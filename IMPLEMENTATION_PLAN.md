@@ -1,0 +1,355 @@
+# DevDeck Implementation Plan
+
+**Basis analisis:** `AGENTS.md`, `spec/PDR.md`, `spec/ARCHITECTURE.md`, `spec/DESIGN.md`, `spec/SECURITY.md`  
+**Status:** Rencana awal; keputusan terbuka di bawah perlu diselesaikan sebelum fase yang terdampak dimulai.
+
+## 1. Tujuan dan batas
+
+Rencana ini mengurutkan implementasi DevDeck sebagai aplikasi desktop lokal untuk mengonfigurasi, menjalankan, memantau, dan menghentikan layanan development. Prioritas utama ialah keandalan lifecycle proses, keamanan konfigurasi dan secret, observabilitas, serta MVP Windows dengan arsitektur yang tetap mendukung Linux dan macOS.
+
+MVP mencakup pengelolaan proyek dan layanan, eksekusi proses native, dependensi layanan, Run All/Stop All, log persisten, health check TCP/HTTP, deteksi konflik port, SSH tunnel, diagnostik, dan konfigurasi yang bertahan setelah aplikasi ditutup. Shell interaktif, cloud, kolaborasi, AI diagnostics, plugin marketplace, Docker, dan fitur P2 lain tidak masuk MVP.
+
+Rencana tidak menetapkan detail yang belum diputuskan spesifikasi. Keputusan yang memengaruhi keamanan, format konfigurasi, integrasi, atau dukungan platform harus dikonfirmasi sebelum implementasi terkait.
+
+## 2. Temuan analisis dokumen
+
+### Kebutuhan dan prioritas
+
+- P0 mencakup project/service manager, proses native, streaming stdout/stderr, lifecycle individual dan grup, dependensi, deteksi kegagalan, log persisten, health check TCP/HTTP, konflik port, serta SSH tunnel.
+- P1 mencakup import/export konfigurasi dan saran diagnostik. Antarmuka konfigurasi YAML juga disebut sebagai kebutuhan, tetapi prioritasnya tidak selaras dengan tabel FR.
+- P2 mencakup Docker, AI diagnostics, dan sistem plugin. Fitur ini ditahan dari MVP.
+- Log viewer harus read-only terhadap stdin; DevDeck bukan terminal emulator.
+- Proses yang hidup belum tentu siap. UI dan core harus menyatakan process state dan readiness secara terpisah.
+- MVP perlu andal lebih dahulu di Windows. Dukungan Linux dan macOS tetap wajib sebelum rilis stabil lintas platform.
+
+### Arsitektur dan teknologi
+
+- `AGENTS.md` menetapkan modular monolith dengan Tauri 2, Rust, Tokio, React, TypeScript, Vite, SQLite, SQLx, Serde, dan YAML. Frontend menggunakan Tailwind CSS 4 sesuai keputusan pengguna.
+- Batas tanggung jawab: presentation berkomunikasi melalui typed IPC; application core mengatur use case dan lifecycle; domain menyimpan aturan dan kontrak adapter; infrastructure menangani proses, filesystem, jaringan, credential, database, dan logging.
+- Dependensi mengarah ke dalam. Frontend tidak menjalankan perintah OS dan tidak memiliki akses filesystem atau process yang unrestricted.
+- `spec/ARCHITECTURE.md` kosong. Detail deployment modul, IPC, state machine, persistence model, adapter contracts, dan strategi platform belum ditentukan.
+- Repository sebelum bootstrap hanya berisi dokumen; belum ada implementasi, manifest dependency, ataupun test suite untuk digunakan kembali.
+
+### Keamanan wajib
+
+- Anggap konfigurasi, path, argumen proses, environment, log, serta output tool sebagai input tidak tepercaya. Validasi di backend sebelum penyimpanan dan sebelum eksekusi.
+- Jalankan executable dan argumen secara terpisah. Shell nonaktif secara default; shell hanya melalui mode eksplisit yang memperlihatkan shell dan command kepada pengguna.
+- Jangan mengeksekusi konfigurasi proyek saat import. Tampilkan konfigurasi untuk ditinjau; pembukaan proyek bukan persetujuan eksekusi.
+- Batasi operasi filesystem ke root yang diizinkan; periksa canonical path, symlink/junction, dan kondisi filesystem saat operasi berlangsung.
+- Simpan credential hanya melalui secure storage OS. Jangan fallback diam-diam ke plaintext jika provider tidak tersedia.
+- Redact secret sebelum data mencapai persistent log. Jangan menyimpan snapshot environment secara default.
+- Batasi Tauri capabilities, IPC, concurrency, channel log, dan buffer. Jangan membuka control server atau mengirim telemetry secara default.
+- Diagnosis bersifat read-only. Saran tidak boleh dijalankan otomatis dan dugaan harus dibedakan dari fakta.
+- Proses yang dihentikan harus benar-benar dikelola DevDeck; jangan hentikan proses berdasarkan nama global. Force termination hanya fallback setelah graceful shutdown gagal dan dicatat.
+
+### UX dan desain
+
+- Terapkan visual minimalis monokrom, layout desktop dengan sidebar, dashboard, status layanan yang tidak hanya bergantung pada warna, dan komponen konsisten.
+- Log memakai tampilan monospaced, stdout/stderr berbeda, timestamp, pencarian/filter, auto-scroll, copy, wrapping, serta rendering yang tetap efisien untuk output besar.
+- Sediakan fokus keyboard, label aksesibel, reduced motion, loading/empty/error/success states, dan layout yang tetap berfungsi pada jendela kecil.
+- Konfirmasi tindakan destruktif dan tampilkan hasil operasi asinkron dengan jelas.
+
+## 3. Konflik, inkonsistensi, risiko, dan pertanyaan
+
+| ID | Temuan | Dampak | Tindak lanjut |
+|---|---|---|---|
+| D-01 | `AGENTS.md` menunjuk `docs/PRD.md`, `docs/ARCHITECTURE.md`, dan `docs/DESIGN.md`; dokumen yang tersedia ada di `spec/`, dan PRD bernama `PDR.md`. | Acuan kanonis dan tautan dokumentasi tidak konsisten. | Konfirmasi lokasi/nama kanonis sebelum perubahan dokumentasi atau implementasi; jangan memindahkan atau mengubah spesifikasi dalam fase rencana ini. |
+| D-02 | `spec/ARCHITECTURE.md` kosong, sementara `AGENTS.md` menentukan stack dan batas modular monolith. | Rincian teknis penting belum punya keputusan arsitektur tertulis. | Lengkapi keputusan arsitektur sebelum membentuk modul, kontrak IPC, schema database, dan mekanisme platform. |
+| D-03 | YAML import/export diberi P1 pada FR-013, tetapi konfigurasi YAML juga masuk kebutuhan konfigurasi umum. | Batas konfigurasi MVP dan perilaku import/export tidak tegas. | Tentukan apakah MVP hanya mengedit konfigurasi melalui UI atau sudah harus membaca/menulis YAML. Tetap validasi dan tinjau konfigurasi sebelum eksekusi. |
+| D-04 | SSH tunnel tercantum P0; roadmap menempatkannya di fase infrastruktur setelah orchestration. Dukungan HTTP tunnel seperti Ngrok juga disebut tanpa prioritas FR yang jelas. | Urutan dan batas adapter tunnel tidak pasti. | Tetapkan apakah SSH masuk MVP pertama, dan apakah integrasi HTTP tunnel termasuk MVP atau rilis lanjutan. |
+| D-05 | PDR menyebut custom command, environment management, health check custom command, dan restart policies; security menetapkan shell off secara default dan mencegah eksekusi implisit. | Istilah “custom command”, cara interpolasi environment, dan kebijakan restart bisa menghasilkan perilaku berisiko jika tidak dibatasi. | Definisikan model executable/args, persetujuan eksplisit shell, aturan environment allowlist/interpolasi, serta kondisi dan batas restart. |
+| D-06 | Target OS secure credential provider tidak seragam, khususnya ketersediaan Secret Service di Linux. | Credential feature dapat gagal atau mendorong fallback tidak aman. | Putuskan provider dan perilaku saat provider tidak tersedia; kegagalan harus tertutup aman tanpa plaintext fallback. |
+| D-07 | Process readiness, health-check interval/retry, timeout, shutdown order, failure propagation, dan restart semantics belum memiliki nilai atau aturan rinci. | Status UI dan orchestration dapat berbeda antar implementasi. | Tetapkan state transition dan kebijakan default sebelum fase lifecycle/orchestration. |
+| D-08 | Retensi log, format persistent log, batas entry, rotasi, dan pemulihan ketika storage penuh belum ditentukan. | Risiko disk/memori tumbuh tanpa batas atau log penting hilang. | Putuskan default retensi dan batas buffer/storage; laporkan kegagalan persistence secara jelas. |
+| D-09 | SECURITY menyebut Midtrans dan Digiflazz dalam contoh external services, tetapi keduanya tidak tercantum pada cakupan produk PDR. | Contoh dapat disalahartikan sebagai kebutuhan integrasi produk. | Perlakukan sebagai contoh kebijakan keamanan saja, bukan komitmen fitur, kecuali pemilik produk menetapkan lain. |
+| D-10 | Distribusi, auto-update, dan signing belum menjadi kebutuhan MVP; SECURITY menetapkan persyaratan jika auto-update kelak ditambahkan. | Rilis lintas platform belum memiliki kriteria operasional distribusi. | Putuskan strategi packaging/signing sebelum rilis stabil; jangan mengimplementasikan auto-update tanpa persetujuan dan verifikasi signature. |
+
+### Risiko teknis utama
+
+- **Orphan process dan PID reuse:** identitas proses tidak cukup berdasarkan PID; implementasi cleanup harus memakai mekanisme OS yang terisolasi dan diuji.
+- **Race lifecycle:** start/stop/restart bersamaan dapat menciptakan duplikasi atau state yang salah; core harus menyerialisasi transisi per layanan/proyek dan menguji konkurensi.
+- **Backpressure log:** proses dapat macet jika stdout/stderr tidak dibaca atau channel tak berbatas menghabiskan memori; pembacaan harus berkelanjutan dengan bounded buffering.
+- **Path escape:** symlink, junction, canonicalization race, serta path di luar project root memerlukan pemeriksaan server-side saat operasi.
+- **Kebocoran secret:** redaction hanya berdasarkan nama environment variable tidak memadai; lakukan sebelum persistence dan uji nilai sensitif maupun format credential.
+- **Output tak tepercaya:** ANSI/escape sequence, HTML, data malformed, dan log terlalu panjang dapat merusak UI atau menghabiskan resource.
+- **Beban MVP:** scope P0 mencakup proses, orchestration, logs, security, health, diagnostics, serta SSH. Gunakan tahap berurutan dan jangan mulai fitur P1/P2 sebelum kriteria MVP tercapai.
+- **Dependency supply chain:** stack sudah ditentukan, tetapi library pendukung belum. Evaluasi maintenance, lisensi, platform, izin, kerentanan, transitive dependencies, dan overhead sebelum penambahan.
+
+## 4. Batas modul dan dependensi kerja
+
+Nama berikut adalah tanggung jawab logis, bukan keputusan struktur direktori.
+
+1. **Domain:** project/service model, konfigurasi bertipe, aturan validasi, lifecycle state, dependency graph, error contracts, dan adapter interfaces.
+2. **Application core:** project/service use cases, orchestration policy, authorization checks, lifecycle coordination, diagnostics, dan execution history.
+3. **Infrastructure:** process adapter dan cleanup per OS, filesystem/path policy, YAML codec, SQLite/SQLx repository dan migrations, log pipeline/storage, health checks, port checks, secure credential provider, serta SSH integration.
+4. **IPC boundary:** typed Tauri commands/events dengan validasi, scope operasi terbatas, typed errors, dan payload tanpa secret.
+5. **Frontend service layer:** typed wrapper IPC dan event subscription cleanup; tidak memanggil API native mentah dari komponen.
+6. **UI:** dashboard, project/service forms, lifecycle controls, log viewer, diagnostics/history, settings, dan reusable design components.
+
+Urutan dependensi: **keputusan arsitektur → domain/config contracts → persistence dan IPC contracts → process/log infrastructure → lifecycle orchestration → UI terhubung → health/diagnostics/tunnel → stabilisasi lintas platform**. Domain tidak boleh bergantung pada Tauri, React, atau implementasi OS. Frontend tidak boleh menjadi sumber kebenaran status layanan.
+
+Stack utama yang telah ditetapkan: Tauri 2, Rust, Tokio, React, TypeScript strict, Vite, SQLite, SQLx, Serde, dan YAML. Library tambahan harus dievaluasi sebelum digunakan.
+
+## 5. Tahapan implementasi
+
+### Fase 0 — Tutup keputusan dan siapkan baseline teknis
+
+**Cakupan:** Jawab D-01 sampai D-10 sejauh berdampak pada MVP; dokumentasikan architecture decision; tetapkan state lifecycle, schema/config versioning, kebijakan default keamanan, strategi credential OS, batas log, dan matriks platform. Inspeksi dependency serta tooling yang tersedia sebelum memilih library.
+
+**Ketergantungan:** Tidak ada; prasyarat semua fase implementasi.
+
+**Kriteria penerimaan:**
+
+- Lokasi spesifikasi kanonis dan prioritas kebutuhan YAML/tunnel disepakati.
+- Keputusan arsitektur menjelaskan batas domain/application/infrastructure/UI, IPC, persistence, adapter, dan isolasi platform.
+- Keputusan security menetapkan perilaku shell, path boundary, secret provider/failure, review konfigurasi, dan proses cleanup.
+- Nilai default readiness, timeout, concurrency, log retention, serta dependency failure tercatat; nilai yang belum disepakati tetap menjadi blocker, bukan asumsi tersembunyi.
+
+### Fase 1 — Bootstrap aplikasi dan fondasi domain/persistence
+
+**Cakupan:** Buat kerangka Tauri 2 dan frontend React/TypeScript; domain Project dan Service; typed application contracts/IPC; repository SQLite dengan migration versioned; konfigurasi project/service bertipe, validasi, versioning; create/edit/select/remove project tanpa menghapus direktori sumber.
+
+**Ketergantungan:** Fase 0.
+
+**Kriteria penerimaan:**
+
+- Aplikasi dapat dibangun dan dijalankan pada Windows sebagai baseline.
+- Pengguna dapat membuat, mengubah, memilih, dan menghapus entri project; penghapusan tidak menyentuh source directory.
+- Metadata dan konfigurasi bertahan setelah restart aplikasi.
+- Schema/malformed input/field keamanan tak dikenal ditolak dengan error terstruktur; migration failure tidak menghapus database.
+- IPC tidak menyediakan operasi generik untuk menjalankan perintah atau membaca/menghapus sembarang file.
+
+### Fase 2 — Process adapter, lifecycle individual, dan log pipeline
+
+**Cakupan:** Eksekusi native dengan executable/args terpisah, working directory tervalidasi, environment eksplisit, process identity, stdout/stderr reader, bounded channels/buffer, typed error, start/stop/restart layanan tunggal, exit code, timeout, cancellation, serta log persisten dengan redaction, rotasi, retention, dan metadata timestamp/project/service.
+
+**Ketergantungan:** Domain/config contracts dari Fase 1 dan keputusan cleanup/timeout dari Fase 0.
+
+**Kriteria penerimaan:**
+
+- Layanan dapat start/stop/restart dan memperlihatkan state proses serta readiness terpisah.
+- Aplikasi menangani executable hilang, working directory invalid, startup failure/timeout, crash, shutdown timeout, cancellation, dan exit code.
+- Tidak ada duplikasi start untuk layanan yang sama; hanya proses yang dikelola DevDeck dapat dihentikan.
+- stdout dan stderr tetap terpisah; output berukuran besar tidak memblokir proses atau membuat buffer tak terbatas.
+- Secret telah diredaksi sebelum persistent logging; log dibatasi dan mengikuti retention yang diputuskan.
+- Tidak ada implicit shell expansion atau fallback ke command string.
+
+### Fase 3 — Orchestration dan state machine
+
+**Cakupan:** Dependency graph, validasi cycle, start selected/Run All, parallel start untuk layanan independen, sequential start untuk dependensi, propagation kegagalan, Stop All dalam urutan aman, graceful shutdown, duplicate prevention, concurrency limits, dan aturan restart yang disepakati.
+
+**Ketergantungan:** Fase 2 dan state transition/default dari Fase 0.
+
+**Kriteria penerimaan:**
+
+- Graph cycle ditolak sebelum eksekusi dengan error yang mengidentifikasi layanan terkait.
+- Layanan independen berjalan paralel dalam batas yang ditentukan; dependensi berjalan lebih dahulu.
+- Kegagalan dependency menghentikan atau menandai dependent sesuai policy yang disepakati.
+- Stop All hanya menghentikan proses milik DevDeck dan mengakhiri tree secara aman.
+- Concurrent start/stop/restart tidak menghasilkan state invalid atau proses ganda.
+- Process exit yang tidak diharapkan tercatat dan diteruskan ke status/diagnostics.
+
+### Fase 4 — Dashboard, project/service UI, dan log viewer
+
+**Cakupan:** Layout sidebar/dashboard, project selector dan forms, service list/detail/actions, global Run All/Stop All, status state/readiness, typed frontend IPC service, event subscriptions dengan cleanup, serta console log read-only.
+
+**Ketergantungan:** IPC dan use cases Fase 1–3; tokens/components mengikuti `spec/DESIGN.md`.
+
+**Kriteria penerimaan:**
+
+- UI menampilkan nama/status project, jumlah layanan aktif/gagal, kontrol global, service list, dan execution events terbaru.
+- Status dapat dibedakan tanpa hanya mengandalkan warna; label dan indikator konsisten.
+- Log viewer mendukung stdout/stderr, timestamp, ANSI aman, search/filter, auto-scroll toggle, clear visible output, copy, wrapping, dan output besar.
+- Log output tidak dirender sebagai HTML dan tidak dapat mengeksekusi escape/script content.
+- UI menampilkan loading, empty, error, success, dan feedback operasi; keyboard/focus/label/reduced motion didukung.
+- Layout tetap usable pada ukuran jendela kecil tanpa horizontal overflow yang tidak perlu.
+
+### Fase 5 — Health checks, port validation, diagnostics, dan history
+
+**Cakupan:** Process-alive, TCP, dan HTTP health check MVP; deteksi konflik port; failure classification; diagnostic evidence/excerpts dan suggested action read-only; execution history; port/status/health di UI.
+
+**Ketergantungan:** Fase 2–4 dan keputusan interval/retry/readiness dari Fase 0.
+
+**Kriteria penerimaan:**
+
+- UI/core membedakan process running dari service ready.
+- TCP/HTTP check timeout, failure, dan success tercatat dengan affected service.
+- Konflik port terdeteksi sebelum startup bila konfigurasi memungkinkan, dan error menjelaskan port/service terkait.
+- Diagnostics membedakan confirmed fact, observed symptom, possible cause, dan suggested action.
+- Diagnosis tidak mengubah konfigurasi, menjalankan command, menghapus file, atau mengirim log eksternal.
+- Execution history menyimpan hasil relevan tanpa secret dan tersedia setelah restart.
+
+### Fase 6 — Secure credential integration dan SSH tunnel
+
+**Cakupan:** Credential provider OS melalui adapter; secret references; SSH local/remote/dynamic forwarding; host key verification; validasi host/port; local bind `127.0.0.1` sebagai default; health/reconnect policy; credential reference; status/exposure dan error di UI.
+
+**Ketergantungan:** Fase 0 untuk D-04/D-06 dan keputusan credential; Fase 2 untuk lifecycle/logging; Fase 4 untuk UI.
+
+**Kriteria penerimaan:**
+
+- Secret hanya disimpan di OS credential storage yang disetujui dan tidak pernah di YAML, SQLite biasa, event, log, atau pesan error.
+- Kegagalan secure provider menghentikan operasi dengan aman; tidak ada fallback plaintext.
+- SSH tidak menonaktifkan host key verification; mismatch menghasilkan warning dan tidak diteruskan otomatis.
+- Tunnel hanya bind ke loopback secara default; binding jaringan memerlukan izin eksplisit dan terlihat oleh pengguna.
+- Tunnel dapat start/stop, memvalidasi port, melaporkan kegagalan, dan menerapkan reconnect policy yang telah disetujui.
+- Tidak ada perubahan otomatis pada `~/.ssh/config` atau `known_hosts`.
+
+### Fase 7 — Konfigurasi import/export dan saran diagnostik P1
+
+**Cakupan:** Hanya setelah batas P1 dikonfirmasi: YAML import/export dengan schema/version validation, preview dan review sebelum eksekusi, secret references saja; saran diagnostik berdasarkan bukti tanpa automatic remediation.
+
+**Ketergantungan:** Fase 1, 5, dan keputusan D-03.
+
+**Kriteria penerimaan:**
+
+- Import malformed/unknown security-sensitive field ditolak secara fail-safe dan memberi error yang dapat ditindaklanjuti.
+- Import tidak menjalankan layanan. Pengguna dapat meninjau executable, args, shell mode, tunnel exposure, serta permission sebelum menjalankan.
+- Export tidak menyertakan secret value atau environment snapshot.
+- Hasil saran ditandai sebagai kemungkinan, menyertakan bukti, dan tidak melakukan tindakan otomatis.
+
+### Fase 8 — Stabilitas lintas platform dan rilis MVP
+
+**Cakupan:** Validasi dan implementasi process tree cleanup per Windows/Linux/macOS; secure storage provider per OS; path/junction/symlink rules; packaging/build validation; regression, resource, UX, dan security gates.
+
+**Ketergantungan:** Fase 1–6 untuk MVP; Fase 7 hanya bila P1 diputuskan masuk rilis.
+
+**Kriteria penerimaan:**
+
+- Windows MVP lolos seluruh skenario lifecycle dan security yang berlaku.
+- Linux dan macOS lolos process, filesystem, credential-provider, dan UI checks sebelum rilis stabil lintas platform.
+- Cleanup diuji menggunakan mekanisme OS yang sesuai dan tidak bergantung pada kill berdasarkan nama executable.
+- Build/package dapat direproduksi melalui toolchain yang dipilih; seluruh dependency dan lisensi ditinjau.
+- Batasan platform/provider dan fitur yang belum tersedia dilaporkan jelas.
+
+### Pekerjaan setelah MVP
+
+Docker adapter, plugin architecture/marketplace, AI diagnostics, remote desktop, cloud deployment/sync, kolaborasi, dan cloud/CI features tetap di luar MVP. Fitur hanya dimulai dengan persetujuan scope, threat review, dan kebutuhan arsitektur yang jelas. Auto-update memerlukan signing, source verification, integrity check, serta rollback aman sebelum implementasi.
+
+## 6. TODO implementasi
+
+Checklist ini melacak pekerjaan yang perlu dibuat. Tandai selesai setelah implementasi dan acceptance criteria fase terkait diverifikasi.
+
+### Fase 0 — Keputusan dan baseline
+
+- [ ] Konfirmasi lokasi/nama spesifikasi kanonis dan batas fitur MVP.
+- [ ] Dokumentasikan keputusan arsitektur, IPC, state lifecycle, schema konfigurasi, dan isolasi platform.
+- [ ] Tetapkan default timeout, readiness, concurrency, restart, serta retensi log.
+- [ ] Evaluasi tooling dan dependency yang dibutuhkan sebelum menambah library.
+
+### Fase 1 — Fondasi aplikasi
+
+- [x] Bootstrap Tauri 2, Rust/Tokio, React, TypeScript strict, Vite, dan Tailwind CSS 4.
+- [ ] Buat model domain Project dan Service serta kontrak error/adapter.
+- [ ] Buat typed application use cases dan batas typed IPC.
+- [ ] Buat SQLite repository dan migration versioned.
+- [ ] Buat konfigurasi bertipe, versioned, dan tervalidasi.
+- [ ] Buat operasi create/edit/select/remove project tanpa menghapus source directory.
+
+### Fase 2 — Proses dan log
+
+- [ ] Buat native process adapter dengan executable/args terpisah.
+- [ ] Buat validasi working directory, environment, dan executable.
+- [ ] Buat lifecycle layanan individual, process identity, timeout, cancellation, dan exit handling.
+- [ ] Buat stdout/stderr streaming dengan bounded channel dan buffer.
+- [ ] Buat log persistence, redaction, rotation, retention, dan metadata.
+- [ ] Buat process tree cleanup yang sesuai OS dan hanya menargetkan proses terkelola.
+
+### Fase 3 — Orchestration
+
+- [ ] Buat dependency graph dan validasi cycle.
+- [ ] Buat start selected/Run All dengan urutan dependensi dan batas parallelism.
+- [ ] Buat failure propagation dan policy restart yang disepakati.
+- [ ] Buat Stop All dengan graceful shutdown dan urutan dependensi yang aman.
+- [ ] Lindungi transisi lifecycle dari start/stop/restart bersamaan.
+
+### Fase 4 — Antarmuka utama
+
+- [ ] Buat design tokens dan komponen UI reusable sesuai DESIGN.
+- [ ] Buat sidebar, dashboard, project forms, dan service list/detail.
+- [ ] Buat typed frontend IPC service dan pembersihan event subscriptions.
+- [ ] Buat kontrol layanan dan Run All/Stop All yang mencerminkan state core.
+- [ ] Buat log viewer read-only dengan filter, search, copy, auto-scroll, dan wrapping.
+- [ ] Tangani ANSI/log tak tepercaya, output besar, keyboard, focus, dan ukuran jendela kecil.
+
+### Fase 5 — Health dan diagnostics
+
+- [ ] Buat process-alive, TCP, dan HTTP health checks.
+- [ ] Buat port conflict detection dan status readiness.
+- [ ] Buat failure classification dan diagnostics read-only berbasis bukti.
+- [ ] Buat execution history tanpa secret.
+
+### Fase 6 — Credential dan SSH
+
+- [ ] Buat secure credential provider adapter untuk platform yang disetujui.
+- [ ] Buat resolusi secret references tanpa plaintext fallback.
+- [ ] Buat SSH local/remote/dynamic forwarding dengan host key verification.
+- [ ] Terapkan loopback binding default, port validation, status, dan reconnect policy.
+- [ ] Tampilkan exposure dan error tunnel di UI.
+
+### Fase 7 — P1 setelah scope disetujui
+
+- [ ] Buat YAML import/export dengan schema/version validation.
+- [ ] Buat preview/review konfigurasi sebelum eksekusi; import tidak menjalankan layanan.
+- [ ] Buat saran diagnostik tanpa automatic remediation.
+
+### Fase 8 — Stabilitas dan rilis
+
+- [ ] Validasi process cleanup, filesystem, dan secure storage di Windows.
+- [ ] Validasi serta isolasi implementasi platform Linux dan macOS.
+- [ ] Jalankan test lifecycle, security, resource, UI, dan regression lintas platform.
+- [ ] Verifikasi format, lint, typecheck, unit/integration tests, build, dependency, dan lisensi.
+- [ ] Catat batasan platform dan fitur yang belum tersedia.
+
+## 7. Strategi testing dan validasi
+
+Test ditambahkan bersama tiap fase pada lapisan domain, application, infrastructure, IPC, dan UI. Test harus membuktikan perilaku; test integrasi kritis tidak boleh hanya memock perilaku yang sedang diverifikasi.
+
+### Unit dan contract tests
+
+- Validasi konfigurasi typed/schema/version, field tidak dikenal, tipe salah, port, environment reference, executable, dan dependency graph/cycle.
+- State transition yang sah/tidak sah, readiness terpisah dari process state, failure propagation, ordering, concurrency limit, dan restart policy.
+- Error mapping terstruktur mempertahankan penyebab tanpa membocorkan internal sensitif.
+- Typed adapter, IPC request/response, dan event payload.
+
+### Integration tests
+
+- SQLite migrations/repository, transaction behavior, restart persistence, malformed DB/config, dan migration failure tanpa data loss otomatis.
+- Process lifecycle nyata untuk missing executable, invalid working directory, port conflict, startup failure, unexpected exit, dependency failure, startup/shutdown timeout, cancellation, process tree cleanup, output besar, dan start/stop bersamaan.
+- Log persistence, stdout/stderr distinction, rotation/retention, redaction sebelum storage, serta perilaku storage failure.
+- TCP/HTTP checks, timeout, port validation, SSH host-key/forwarding behavior sesuai adapter yang dipilih.
+- IPC invalid payload/authorization, event cleanup, dan scope operasi filesystem.
+
+### Security tests
+
+- YAML malformed/unknown field, command injection argument, shell mode explicit, executable/path validation, dan konfigurasi tidak dijalankan saat import.
+- Path traversal, canonical path, symlink/junction escape, project root invalid, unauthorized path, serta race/file replacement.
+- Duplicate process prevention, process identity/PID reuse handling, cleanup hanya untuk process terkelola, dan output berlebihan.
+- Secret reference resolution, redaction berdasarkan nama maupun pola, provider failure, secret non-persistence, serta tidak bocor melalui errors/events/diagnostics.
+- Invalid/unauthorized IPC, untrusted HTML/ANSI/binary log rendering, network binding default, SSH host-key mismatch, dan credential handling.
+- Verifikasi tidak ada telemetry, remote control server, atau insecure fallback aktif secara default.
+
+### Frontend, desain, dan platform checks
+
+- TypeScript strict, lint/typecheck, UI tests untuk state/loading/error/actions dan event subscription cleanup.
+- Keyboard-only navigation, visible focus, semantic labels, contrast, reduced motion, status non-color, resize layout, dan log rendering berukuran besar.
+- Jalankan process/filesystem/security integration suite pada Windows, Linux, dan macOS. Isolasi platform-specific implementation pada infrastructure.
+- Pada setiap pull request, jalankan format, lint, typecheck, unit tests, integration tests yang relevan, dan build. Jangan laporkan hasil yang belum dijalankan.
+
+## 8. Definition of Done
+
+Sebuah fase selesai hanya jika kriteria penerimaannya lulus, test relevan benar-benar dijalankan, dan perubahan telah direview terhadap arsitektur serta keamanan.
+
+MVP siap dinyatakan selesai ketika:
+
+1. Pengguna dapat membuat project dan beberapa service dengan command/working directory tervalidasi.
+2. Konfigurasi dan history yang diperlukan bertahan setelah aplikasi dimulai ulang.
+3. Dependency tervalidasi; Run All mengikuti urutan/parallelism yang ditentukan dan melaporkan failure.
+4. Pengguna melihat log live per service, status proses/readiness, dan hasil diagnostik yang berbasis bukti.
+5. Stop All membersihkan hanya process tree yang dikelola DevDeck secara aman.
+6. Health check TCP/HTTP, konflik port, serta SSH MVP tersedia sesuai keputusan scope.
+7. Tidak ada secret plaintext, implicit shell execution, unrestricted frontend/IPC access, atau log output sebagai HTML.
+8. Resource dibatasi; cancellation, timeout, high-volume logs, dan konkurensi ditangani.
+9. UI memenuhi acceptance criteria desain dan aksesibilitas yang berlaku.
+10. Windows MVP tervalidasi; Linux dan macOS tervalidasi sebelum rilis stabil lintas platform.
+11. Format, lint, typecheck, unit, integration, security, dan build checks yang relevan lulus.
+12. Diff hanya memuat perubahan terkait, dependency baru telah dievaluasi, limitations dicatat, dan tidak ada TODO kritis yang diklaim selesai.
