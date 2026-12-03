@@ -424,10 +424,12 @@ impl ProcessState {
                 | (Self::Starting, Self::Stopping)
                 | (Self::Starting, Self::Failed)
                 | (Self::Running, Self::Stopping)
+                | (Self::Running, Self::Stopped)
                 | (Self::Running, Self::Failed)
                 | (Self::Stopping, Self::Stopped)
                 | (Self::Stopping, Self::Failed)
                 | (Self::Failed, Self::Starting)
+                | (Self::Failed, Self::Stopping)
                 | (Self::Failed, Self::Stopped)
         )
     }
@@ -530,6 +532,7 @@ mod tests {
     fn process_state_allows_only_defined_transitions() {
         assert!(ProcessState::Stopped.can_transition_to(ProcessState::Starting));
         assert!(ProcessState::Running.can_transition_to(ProcessState::Failed));
+        assert!(ProcessState::Running.can_transition_to(ProcessState::Stopped));
         assert!(!ProcessState::Stopped.can_transition_to(ProcessState::Running));
     }
 

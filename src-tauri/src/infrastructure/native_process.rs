@@ -1,0 +1,804 @@
+use std::{
+    collections::HashSet,
+    env, fs, io,
+    path::{Component, Path, PathBuf},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use tokio::process::{Child, Command};
+
+use crate::domain::{
+    AdapterError, AdapterErrorKind, AdapterKind, AdapterOperation, AdapterRuntime, HealthStatus,
+    ProcessExit, ProcessIdentity, RuntimeInfo, Service, ServiceAdapter, ServiceId,
+};
+
+static NEXT_PROCESS_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub struct NativeProcessAdapter;
+
+pub struct NativeProcessRuntime {
+    child: tokio::sync::Mutex<Child>,
+    info: Mutex<RuntimeInfo>,
+    service_id: ServiceId,
+}
+
+pub struct PreparedProcess {
+    command: Command,
+    service_id: ServiceId,
+}
+
+impl AdapterRuntime for NativeProcessRuntime {
+    fn runtime_info(&self) -> RuntimeInfo {
+        self.info
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    async fn wait_for_exit(&self) -> Result<ProcessExit, AdapterError> {
+        let status = self.child.lock().await.wait().await.map_err(|error| {
+            AdapterError::new(
+                self.service_id.clone(),
+                AdapterOperation::Wait,
+                process_io_error_kind(&error),
+                format!("Failed waiting for native process to exit: {error}"),
+                false,
+            )
+        })?;
+        let exit = ProcessExit {
+            code: status.code(),
+            success: status.success(),
+        };
+        set_exit_code(&self.info, exit.code);
+        Ok(exit)
+    }
+}
+
+impl ServiceAdapter for NativeProcessAdapter {
+    type Prepared = PreparedProcess;
+    type Runtime = NativeProcessRuntime;
+
+    fn kind(&self) -> AdapterKind {
+        AdapterKind::NativeProcess
+    }
+
+    async fn validate(&self, service: &Service) -> Result<(), AdapterError> {
+        validate_process(service)?;
+        Ok(())
+    }
+
+    async fn prepare(&self, service: &Service) -> Result<Self::Prepared, AdapterError> {
+        let validated = validate_process(service)?;
+
+        let mut command = Command::new(validated.executable);
+        command.args(service.command().arguments());
+        command.kill_on_drop(true);
+        if let Some(working_directory) = validated.working_directory {
+            command.current_dir(working_directory);
+        }
+        command.envs(validated.environment);
+
+        Ok(PreparedProcess {
+            command,
+            service_id: service.id().clone(),
+        })
+    }
+
+    async fn start(&self, mut prepared: Self::Prepared) -> Result<Self::Runtime, AdapterError> {
+        let service_id = prepared.service_id;
+        let child = prepared.command.spawn().map_err(|error| {
+            AdapterError::new(
+                service_id.clone(),
+                AdapterOperation::Start,
+                process_io_error_kind(&error),
+                format!("Failed to spawn native process: {error}"),
+                false,
+            )
+        })?;
+        let process_id = child.id();
+        let process_identity = ProcessIdentity {
+            instance_id: NEXT_PROCESS_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+            process_id,
+        };
+
+        Ok(NativeProcessRuntime {
+            child: tokio::sync::Mutex::new(child),
+            info: Mutex::new(RuntimeInfo {
+                process_id,
+                process_identity: Some(process_identity),
+                endpoints: Vec::new(),
+                exit_code: None,
+            }),
+            service_id,
+        })
+    }
+
+    async fn health_check(
+        &self,
+        _runtime: &Self::Runtime,
+    ) -> Result<Option<HealthStatus>, AdapterError> {
+        Ok(None)
+    }
+
+    async fn stop(&self, runtime: &Self::Runtime, timeout: Duration) -> Result<(), AdapterError> {
+        let service_id = runtime.service_id.clone();
+        let mut child = runtime.child.lock().await;
+        if let Some(status) = child.try_wait().map_err(|error| {
+            AdapterError::new(
+                service_id.clone(),
+                AdapterOperation::Stop,
+                process_io_error_kind(&error),
+                format!("Failed to inspect native process before stopping: {error}"),
+                false,
+            )
+        })? {
+            set_exit_code(&runtime.info, status.code());
+            return Ok(());
+        }
+
+        if let Err(error) = child.start_kill() {
+            if let Some(status) = child.try_wait().map_err(|wait_error| {
+                AdapterError::new(
+                    service_id.clone(),
+                    AdapterOperation::Stop,
+                    process_io_error_kind(&wait_error),
+                    format!("Failed to inspect native process after stop error: {wait_error}"),
+                    false,
+                )
+            })? {
+                set_exit_code(&runtime.info, status.code());
+                return Ok(());
+            }
+
+            return Err(AdapterError::new(
+                service_id,
+                AdapterOperation::Stop,
+                process_io_error_kind(&error),
+                format!("Failed to stop native process: {error}"),
+                false,
+            ));
+        }
+
+        let status = tokio::time::timeout(timeout, child.wait())
+            .await
+            .map_err(|_| {
+                AdapterError::new(
+                    service_id.clone(),
+                    AdapterOperation::Stop,
+                    AdapterErrorKind::Timeout,
+                    "Timed out waiting for native process to stop",
+                    true,
+                )
+            })?
+            .map_err(|error| {
+                AdapterError::new(
+                    service_id.clone(),
+                    AdapterOperation::Stop,
+                    process_io_error_kind(&error),
+                    format!("Failed waiting for native process to stop: {error}"),
+                    false,
+                )
+            })?;
+        set_exit_code(&runtime.info, status.code());
+        Ok(())
+    }
+}
+
+struct ValidatedProcess {
+    executable: PathBuf,
+    working_directory: Option<PathBuf>,
+    environment: Vec<(String, String)>,
+}
+
+fn validate_process(service: &Service) -> Result<ValidatedProcess, AdapterError> {
+    if service.adapter() != &AdapterKind::NativeProcess {
+        return Err(AdapterError::new(
+            service.id().clone(),
+            AdapterOperation::Validate,
+            AdapterErrorKind::InvalidConfiguration,
+            "Service adapter kind does not match native process adapter",
+            false,
+        ));
+    }
+
+    service.validate().map_err(|error| {
+        AdapterError::new(
+            service.id().clone(),
+            AdapterOperation::Validate,
+            AdapterErrorKind::InvalidConfiguration,
+            format!("Invalid service configuration: {error}"),
+            false,
+        )
+    })?;
+
+    let mut environment = Vec::with_capacity(service.environment().len());
+    let mut environment_names = HashSet::with_capacity(service.environment().len());
+    let mut path_override = None;
+    for (name, value) in service.environment() {
+        let normalized_name = normalized_environment_name(name);
+        if !environment_names.insert(normalized_name) {
+            return Err(AdapterError::new(
+                service.id().clone(),
+                AdapterOperation::Validate,
+                AdapterErrorKind::InvalidConfiguration,
+                format!("Duplicate environment variable name: {name}"),
+                false,
+            ));
+        }
+
+        match value {
+            crate::domain::EnvironmentValue::Literal(value) if !value.contains('\0') => {
+                if is_path_variable(name) {
+                    path_override = Some(value.clone().into());
+                }
+                environment.push((name.clone(), value.clone()));
+            }
+            crate::domain::EnvironmentValue::Literal(_) => {
+                return Err(AdapterError::new(
+                    service.id().clone(),
+                    AdapterOperation::Validate,
+                    AdapterErrorKind::InvalidConfiguration,
+                    format!("Environment variable {name} contains a null character"),
+                    false,
+                ));
+            }
+            crate::domain::EnvironmentValue::SecretRef(_) => {
+                return Err(AdapterError::new(
+                    service.id().clone(),
+                    AdapterOperation::Validate,
+                    AdapterErrorKind::Unsupported,
+                    format!("Secret reference for environment variable {name} cannot be resolved"),
+                    false,
+                ));
+            }
+        }
+    }
+
+    let working_directory = service
+        .working_directory()
+        .map(|path| validate_working_directory(service, path))
+        .transpose()?;
+    let executable = resolve_executable(service, working_directory.as_deref(), path_override)?;
+
+    Ok(ValidatedProcess {
+        executable,
+        working_directory,
+        environment,
+    })
+}
+
+fn validate_working_directory(service: &Service, path: &Path) -> Result<PathBuf, AdapterError> {
+    let canonical_path = fs::canonicalize(path).map_err(|error| {
+        AdapterError::new(
+            service.id().clone(),
+            AdapterOperation::Validate,
+            match error.kind() {
+                io::ErrorKind::PermissionDenied => AdapterErrorKind::PermissionDenied,
+                io::ErrorKind::NotFound => AdapterErrorKind::InvalidConfiguration,
+                _ => AdapterErrorKind::Io,
+            },
+            format!("Working directory is invalid or inaccessible: {error}"),
+            false,
+        )
+    })?;
+
+    if !canonical_path.is_dir() {
+        return Err(AdapterError::new(
+            service.id().clone(),
+            AdapterOperation::Validate,
+            AdapterErrorKind::InvalidConfiguration,
+            "Working directory must be a directory",
+            false,
+        ));
+    }
+
+    Ok(canonical_path)
+}
+
+fn resolve_executable(
+    service: &Service,
+    working_directory: Option<&Path>,
+    path_override: Option<std::ffi::OsString>,
+) -> Result<PathBuf, AdapterError> {
+    let executable = service.command().executable();
+    let is_path = executable
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_)))
+        || executable.components().count() > 1;
+
+    if is_path {
+        let path = if executable.is_absolute() {
+            executable.to_owned()
+        } else {
+            let base_directory = match working_directory {
+                Some(directory) => directory.to_owned(),
+                None => env::current_dir().map_err(|error| {
+                    AdapterError::new(
+                        service.id().clone(),
+                        AdapterOperation::Validate,
+                        AdapterErrorKind::Io,
+                        format!("Could not resolve executable path: {error}"),
+                        false,
+                    )
+                })?,
+            };
+            base_directory.join(executable)
+        };
+        return validate_executable_file(service, &path);
+    }
+
+    let mut permission_denied = false;
+    for directory in executable_search_paths(path_override, working_directory, service)? {
+        for candidate in executable_candidates(&directory, executable) {
+            match fs::metadata(&candidate) {
+                Ok(metadata) if metadata.is_file() => {
+                    if !is_executable(&metadata) {
+                        permission_denied = true;
+                        continue;
+                    }
+                    return fs::canonicalize(candidate).map_err(|error| {
+                        AdapterError::new(
+                            service.id().clone(),
+                            AdapterOperation::Validate,
+                            process_io_error_kind(&error),
+                            format!("Could not resolve executable: {error}"),
+                            false,
+                        )
+                    });
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    permission_denied = true;
+                }
+                Err(error) => {
+                    return Err(AdapterError::new(
+                        service.id().clone(),
+                        AdapterOperation::Validate,
+                        AdapterErrorKind::Io,
+                        format!("Could not inspect executable candidate: {error}"),
+                        false,
+                    ));
+                }
+            }
+        }
+    }
+
+    Err(AdapterError::new(
+        service.id().clone(),
+        AdapterOperation::Validate,
+        if permission_denied {
+            AdapterErrorKind::PermissionDenied
+        } else {
+            AdapterErrorKind::ExecutableNotFound
+        },
+        format!("Executable is not available: {}", executable.display()),
+        false,
+    ))
+}
+
+fn validate_executable_file(service: &Service, path: &Path) -> Result<PathBuf, AdapterError> {
+    let mut permission_denied = false;
+    let mut not_file = false;
+    for candidate in executable_path_candidates(path) {
+        match fs::metadata(&candidate) {
+            Ok(metadata) if !metadata.is_file() => not_file = true,
+            Ok(metadata) if !is_executable(&metadata) => permission_denied = true,
+            Ok(_) => {
+                return fs::canonicalize(candidate).map_err(|error| {
+                    AdapterError::new(
+                        service.id().clone(),
+                        AdapterOperation::Validate,
+                        process_io_error_kind(&error),
+                        format!("Could not resolve executable: {error}"),
+                        false,
+                    )
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(AdapterError::new(
+                    service.id().clone(),
+                    AdapterOperation::Validate,
+                    process_io_error_kind(&error),
+                    format!("Could not inspect executable: {error}"),
+                    false,
+                ));
+            }
+        }
+    }
+
+    let (kind, message) = if permission_denied {
+        (
+            AdapterErrorKind::PermissionDenied,
+            "Executable file does not have execute permission",
+        )
+    } else if not_file {
+        (
+            AdapterErrorKind::InvalidConfiguration,
+            "Executable path must refer to a file",
+        )
+    } else {
+        (
+            AdapterErrorKind::ExecutableNotFound,
+            "Executable file was not found",
+        )
+    };
+    Err(AdapterError::new(
+        service.id().clone(),
+        AdapterOperation::Validate,
+        kind,
+        message,
+        false,
+    ))
+}
+
+fn executable_search_paths(
+    path_override: Option<std::ffi::OsString>,
+    working_directory: Option<&Path>,
+    service: &Service,
+) -> Result<Vec<PathBuf>, AdapterError> {
+    #[cfg(windows)]
+    let path_override_was_set = path_override.is_some();
+    let inherited_path = env::var_os("PATH");
+    let mut paths: Vec<PathBuf> = path_override
+        .or_else(|| inherited_path.clone())
+        .map(|path| env::split_paths(&path).collect())
+        .unwrap_or_default();
+
+    #[cfg(unix)]
+    if paths.is_empty() && env::var_os("PATH").is_none() {
+        paths.extend([PathBuf::from("/bin"), PathBuf::from("/usr/bin")]);
+    }
+
+    #[cfg(windows)]
+    {
+        if let Ok(executable) = env::current_exe()
+            && let Some(directory) = executable.parent()
+        {
+            paths.push(directory.to_owned());
+        }
+        if let Some(system_root) = env::var_os("SystemRoot") {
+            paths.push(PathBuf::from(&system_root).join("System32"));
+            paths.push(PathBuf::from(&system_root));
+        }
+        if path_override_was_set && let Some(parent_path) = inherited_path {
+            paths.extend(env::split_paths(&parent_path));
+        }
+    }
+
+    paths.retain(|path| !path.as_os_str().is_empty());
+    let base_directory = match working_directory {
+        Some(directory) => directory.to_owned(),
+        None => env::current_dir().map_err(|error| {
+            AdapterError::new(
+                service.id().clone(),
+                AdapterOperation::Validate,
+                AdapterErrorKind::Io,
+                format!("Could not resolve executable search path: {error}"),
+                false,
+            )
+        })?,
+    };
+
+    Ok(paths
+        .into_iter()
+        .map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                base_directory.join(path)
+            }
+        })
+        .collect())
+}
+
+fn executable_candidates(directory: &Path, executable: &Path) -> Vec<PathBuf> {
+    executable_path_candidates(&directory.join(executable))
+}
+
+fn executable_path_candidates(path: &Path) -> Vec<PathBuf> {
+    let direct = path.to_owned();
+    let mut candidates = vec![direct.clone()];
+
+    #[cfg(windows)]
+    if path.extension().is_none() {
+        let mut with_extension = direct;
+        with_extension.set_extension("exe");
+        candidates.push(with_extension);
+    }
+
+    candidates
+}
+
+#[cfg(windows)]
+fn normalized_environment_name(name: &str) -> String {
+    name.to_ascii_uppercase()
+}
+
+#[cfg(not(windows))]
+fn normalized_environment_name(name: &str) -> String {
+    name.to_owned()
+}
+
+#[cfg(windows)]
+fn is_path_variable(name: &str) -> bool {
+    name.eq_ignore_ascii_case("PATH")
+}
+
+#[cfg(not(windows))]
+fn is_path_variable(name: &str) -> bool {
+    name == "PATH"
+}
+
+#[cfg(unix)]
+fn is_executable(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_metadata: &fs::Metadata) -> bool {
+    true
+}
+
+fn set_exit_code(info: &Mutex<RuntimeInfo>, exit_code: Option<i32>) {
+    info.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .exit_code = exit_code;
+}
+
+fn process_io_error_kind(error: &io::Error) -> AdapterErrorKind {
+    match error.kind() {
+        io::ErrorKind::NotFound => AdapterErrorKind::ExecutableNotFound,
+        io::ErrorKind::PermissionDenied => AdapterErrorKind::PermissionDenied,
+        _ => AdapterErrorKind::Io,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::domain::{CommandSpec, EnvironmentValue, SecretReference, Service};
+
+    fn service(executable: impl Into<std::path::PathBuf>, arguments: Vec<String>) -> Service {
+        configured_service(executable, arguments, None, BTreeMap::new())
+    }
+
+    fn configured_service(
+        executable: impl Into<std::path::PathBuf>,
+        arguments: Vec<String>,
+        working_directory: Option<PathBuf>,
+        environment: BTreeMap<String, EnvironmentValue>,
+    ) -> Service {
+        Service::new(
+            ServiceId::new("native-process-test").expect("service ID should be valid"),
+            "Native process test",
+            AdapterKind::NativeProcess,
+            CommandSpec::new(executable, arguments).expect("command should be valid"),
+            working_directory,
+            environment,
+            true,
+            Vec::new(),
+        )
+        .expect("service should be valid")
+    }
+
+    #[tokio::test]
+    async fn spawns_with_separate_arguments_and_stops_child() {
+        let working_directory =
+            std::env::temp_dir().join(format!("devdeck-process-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&working_directory).expect("working directory should be created");
+        let working_directory = std::fs::canonicalize(working_directory)
+            .expect("working directory should canonicalize");
+        let service = configured_service(
+            std::env::current_exe().expect("test executable should be available"),
+            vec![
+                "--exact".to_owned(),
+                "infrastructure::native_process::tests::child_process_helper".to_owned(),
+                "--ignored".to_owned(),
+                "--nocapture".to_owned(),
+            ],
+            Some(working_directory.clone()),
+            BTreeMap::from([
+                (
+                    "DEVDECK_PROCESS_TEST_CHILD".to_owned(),
+                    EnvironmentValue::Literal("1".to_owned()),
+                ),
+                (
+                    "DEVDECK_PROCESS_TEST_CWD".to_owned(),
+                    EnvironmentValue::Literal(working_directory.to_string_lossy().into_owned()),
+                ),
+                (
+                    "DEVDECK_PROCESS_TEST_VALUE".to_owned(),
+                    EnvironmentValue::Literal("separate-env".to_owned()),
+                ),
+                (
+                    "DEVDECK_PROCESS_TEST_HOLD".to_owned(),
+                    EnvironmentValue::Literal("1".to_owned()),
+                ),
+            ]),
+        );
+        let adapter = NativeProcessAdapter;
+        let prepared = adapter
+            .prepare(&service)
+            .await
+            .expect("native process should prepare");
+
+        let runtime = adapter
+            .start(prepared)
+            .await
+            .expect("native process should start");
+        let process_id = runtime
+            .runtime_info()
+            .process_id
+            .expect("started process should have an ID");
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(runtime.child.lock().await.try_wait().unwrap().is_none());
+        assert_eq!(adapter.health_check(&runtime).await.unwrap(), None);
+
+        adapter
+            .stop(&runtime, Duration::from_secs(5))
+            .await
+            .expect("native process should stop");
+        assert!(runtime.child.lock().await.try_wait().unwrap().is_some());
+        assert_eq!(runtime.runtime_info().process_id, Some(process_id));
+        std::fs::remove_dir(working_directory).expect("working directory should be removable");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn child_process_helper() {
+        if std::env::var_os("DEVDECK_PROCESS_TEST_CHILD").is_some() {
+            if let Some(expected_directory) = std::env::var_os("DEVDECK_PROCESS_TEST_CWD") {
+                assert_eq!(
+                    fs::canonicalize(
+                        std::env::current_dir()
+                            .expect("child working directory should be readable")
+                    )
+                    .expect("child working directory should canonicalize"),
+                    PathBuf::from(expected_directory)
+                );
+            }
+            if let Some(expected_value) = std::env::var_os("DEVDECK_PROCESS_TEST_VALUE") {
+                assert_eq!(expected_value, "separate-env");
+            }
+            if std::env::var_os("DEVDECK_PROCESS_TEST_FAIL").is_some() {
+                std::process::exit(17);
+            }
+            if std::env::var_os("DEVDECK_PROCESS_TEST_HOLD").is_some() {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reports_missing_executable_as_structured_error() {
+        let missing_executable =
+            std::env::temp_dir().join(format!("devdeck-missing-executable-{}", std::process::id()));
+        let service = service(missing_executable, Vec::new());
+        let adapter = NativeProcessAdapter;
+        let error = adapter.validate(&service).await.unwrap_err();
+        assert_eq!(error.kind, AdapterErrorKind::ExecutableNotFound);
+        assert_eq!(error.service_id, *service.id());
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_working_directory() {
+        let missing_directory =
+            std::env::temp_dir().join(format!("devdeck-missing-cwd-{}", std::process::id()));
+        let service = configured_service(
+            std::env::current_exe().expect("test executable should be available"),
+            Vec::new(),
+            Some(missing_directory),
+            BTreeMap::new(),
+        );
+
+        let error = NativeProcessAdapter.validate(&service).await.unwrap_err();
+        assert_eq!(error.kind, AdapterErrorKind::InvalidConfiguration);
+
+        let file_path = std::env::current_exe().expect("test executable should be available");
+        let service = configured_service(
+            file_path.clone(),
+            Vec::new(),
+            Some(file_path),
+            BTreeMap::new(),
+        );
+        let error = NativeProcessAdapter.validate(&service).await.unwrap_err();
+        assert_eq!(error.kind, AdapterErrorKind::InvalidConfiguration);
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_environment_values_and_unresolved_secret_references() {
+        let executable = std::env::current_exe().expect("test executable should be available");
+        let invalid_value = configured_service(
+            executable.clone(),
+            Vec::new(),
+            None,
+            BTreeMap::from([(
+                "INVALID_VALUE".to_owned(),
+                EnvironmentValue::Literal("value\0with-null".to_owned()),
+            )]),
+        );
+        let error = NativeProcessAdapter
+            .validate(&invalid_value)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, AdapterErrorKind::InvalidConfiguration);
+
+        let secret_reference = configured_service(
+            executable,
+            Vec::new(),
+            None,
+            BTreeMap::from([(
+                "TOKEN".to_owned(),
+                EnvironmentValue::SecretRef(
+                    SecretReference::new("token").expect("secret reference should be valid"),
+                ),
+            )]),
+        );
+        let error = NativeProcessAdapter
+            .validate(&secret_reference)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, AdapterErrorKind::Unsupported);
+    }
+
+    #[tokio::test]
+    async fn resolves_bare_executable_from_configured_path() {
+        let executable = std::env::current_exe().expect("test executable should be available");
+        let directory = executable
+            .parent()
+            .expect("test executable should have a parent directory");
+        let filename = executable
+            .file_name()
+            .expect("test executable should have a filename")
+            .to_string_lossy()
+            .into_owned();
+        let service = configured_service(
+            filename,
+            Vec::new(),
+            None,
+            BTreeMap::from([(
+                "PATH".to_owned(),
+                EnvironmentValue::Literal(directory.to_string_lossy().into_owned()),
+            )]),
+        );
+
+        NativeProcessAdapter
+            .validate(&service)
+            .await
+            .expect("executable should resolve from configured PATH");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn rejects_case_insensitive_duplicate_environment_names() {
+        let service = configured_service(
+            std::env::current_exe().expect("test executable should be available"),
+            Vec::new(),
+            None,
+            BTreeMap::from([
+                (
+                    "PATH".to_owned(),
+                    EnvironmentValue::Literal("first".to_owned()),
+                ),
+                (
+                    "Path".to_owned(),
+                    EnvironmentValue::Literal("second".to_owned()),
+                ),
+            ]),
+        );
+
+        let error = NativeProcessAdapter.validate(&service).await.unwrap_err();
+        assert_eq!(error.kind, AdapterErrorKind::InvalidConfiguration);
+    }
+}

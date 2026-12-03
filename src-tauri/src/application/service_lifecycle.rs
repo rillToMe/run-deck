@@ -1,0 +1,907 @@
+use std::{future::Future, sync::Arc, time::Duration};
+
+use thiserror::Error;
+use tokio::{
+    sync::{Mutex, watch},
+    task::JoinHandle,
+    time::Instant,
+};
+
+use crate::domain::{
+    AdapterError, AdapterErrorKind, AdapterOperation, AdapterRuntime, ProcessExit, ProcessIdentity,
+    ProcessState, RuntimeInfo, Service, ServiceAdapter, ServiceId,
+};
+
+#[derive(Clone)]
+pub struct CancellationToken {
+    sender: watch::Sender<bool>,
+}
+
+impl CancellationToken {
+    pub fn new() -> Self {
+        let (sender, _) = watch::channel(false);
+        Self { sender }
+    }
+
+    pub fn cancel(&self) {
+        self.sender.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.sender.borrow()
+    }
+
+    async fn cancelled(&self) {
+        let mut receiver = self.sender.subscribe();
+        loop {
+            if *receiver.borrow() {
+                return;
+            }
+            if receiver.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
+impl Default for CancellationToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum LifecycleError {
+    #[error("Cannot transition service from {from:?} to {to:?}")]
+    InvalidTransition {
+        from: ProcessState,
+        to: ProcessState,
+    },
+    #[error("A process is still managed for this service")]
+    ProcessStillManaged,
+    #[error("Service process identity is unavailable")]
+    ProcessIdentityUnavailable,
+    #[error("Service operation timed out during {phase}")]
+    Timeout { phase: &'static str },
+    #[error("Service operation was cancelled")]
+    Cancelled,
+    #[error("Service process monitor failed")]
+    MonitorFailed,
+    #[error(transparent)]
+    Adapter(#[from] AdapterError),
+}
+
+struct LifecycleStatus<R> {
+    state: ProcessState,
+    generation: u64,
+    identity: Option<ProcessIdentity>,
+    runtime: Option<Arc<R>>,
+    monitor: Option<JoinHandle<()>>,
+    last_exit: Option<ProcessExit>,
+    last_error: Option<AdapterError>,
+}
+
+impl<R> LifecycleStatus<R> {
+    fn transition(&mut self, next: ProcessState) -> Result<(), LifecycleError> {
+        if !self.state.can_transition_to(next) {
+            return Err(LifecycleError::InvalidTransition {
+                from: self.state,
+                to: next,
+            });
+        }
+        self.state = next;
+        Ok(())
+    }
+}
+
+pub struct ServiceLifecycle<A: ServiceAdapter> {
+    adapter: A,
+    service: Service,
+    operation: Mutex<()>,
+    status: Arc<Mutex<LifecycleStatus<A::Runtime>>>,
+    monitor_shutdown: CancellationToken,
+}
+
+impl<A: ServiceAdapter> ServiceLifecycle<A> {
+    pub fn new(service: Service, adapter: A) -> Self {
+        Self {
+            adapter,
+            service,
+            operation: Mutex::new(()),
+            status: Arc::new(Mutex::new(LifecycleStatus {
+                state: ProcessState::Stopped,
+                generation: 0,
+                identity: None,
+                runtime: None,
+                monitor: None,
+                last_exit: None,
+                last_error: None,
+            })),
+            monitor_shutdown: CancellationToken::new(),
+        }
+    }
+
+    pub async fn start(
+        &self,
+        timeout: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessIdentity, LifecycleError> {
+        let _operation = self.operation.lock().await;
+        if cancellation.is_cancelled() {
+            return Err(LifecycleError::Cancelled);
+        }
+        let deadline = Instant::now() + timeout;
+
+        let (generation, previous_monitor) = {
+            let mut status = self.status.lock().await;
+            if status.state == ProcessState::Failed && status.runtime.is_some() {
+                return Err(LifecycleError::ProcessStillManaged);
+            }
+            status.transition(ProcessState::Starting)?;
+            status.generation = status.generation.wrapping_add(1);
+            status.identity = None;
+            status.last_exit = None;
+            status.last_error = None;
+            (status.generation, status.monitor.take())
+        };
+        if let Err(error) = abort_monitor(previous_monitor).await {
+            self.fail_start(generation, &error).await?;
+            return Err(error);
+        }
+
+        let prepared = match cancellable_deadline(
+            deadline,
+            cancellation,
+            "prepare",
+            self.adapter.prepare(&self.service),
+        )
+        .await
+        {
+            Ok(prepared) => prepared,
+            Err(LifecycleError::Cancelled) => {
+                self.finish_cancelled_start(generation).await?;
+                return Err(LifecycleError::Cancelled);
+            }
+            Err(error) => {
+                self.fail_start(generation, &error).await?;
+                return Err(error);
+            }
+        };
+
+        let runtime = match cancellable_deadline(
+            deadline,
+            cancellation,
+            "start",
+            self.adapter.start(prepared),
+        )
+        .await
+        {
+            Ok(runtime) => Arc::new(runtime),
+            Err(LifecycleError::Cancelled) => {
+                self.finish_cancelled_start(generation).await?;
+                return Err(LifecycleError::Cancelled);
+            }
+            Err(error) => {
+                self.fail_start(generation, &error).await?;
+                return Err(error);
+            }
+        };
+
+        let Some(identity) = runtime.runtime_info().process_identity else {
+            let cleanup = tokio::time::timeout_at(deadline, async {
+                self.adapter
+                    .stop(&runtime, deadline.saturating_duration_since(Instant::now()))
+                    .await?;
+                runtime.wait_for_exit().await.map(|_| ())
+            })
+            .await;
+            let cleanup_error = match cleanup {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(error),
+                Err(_) => Some(AdapterError::new(
+                    self.service.id().clone(),
+                    AdapterOperation::Stop,
+                    AdapterErrorKind::Timeout,
+                    "Timed out cleaning up service without process identity",
+                    true,
+                )),
+            };
+            let mut status = self.status.lock().await;
+            if status.generation == generation && status.state == ProcessState::Starting {
+                status.transition(ProcessState::Failed)?;
+                status.runtime = cleanup_error.as_ref().map(|_| runtime.clone());
+                status.last_error = Some(cleanup_error.clone().unwrap_or_else(|| {
+                    AdapterError::new(
+                        self.service.id().clone(),
+                        AdapterOperation::Start,
+                        AdapterErrorKind::Other,
+                        LifecycleError::ProcessIdentityUnavailable.to_string(),
+                        false,
+                    )
+                }));
+            }
+            return Err(cleanup_error
+                .map(LifecycleError::Adapter)
+                .unwrap_or(LifecycleError::ProcessIdentityUnavailable));
+        };
+
+        {
+            let mut status = self.status.lock().await;
+            status.transition(ProcessState::Running)?;
+            status.identity = Some(identity.clone());
+            status.runtime = Some(runtime.clone());
+        }
+
+        let monitor = self.monitor_exit(generation, identity.clone(), runtime);
+        let mut status = self.status.lock().await;
+        if status.generation == generation
+            && status.identity.as_ref() == Some(&identity)
+            && status.state == ProcessState::Running
+        {
+            status.monitor = Some(monitor);
+        } else {
+            monitor.abort();
+        }
+
+        Ok(identity)
+    }
+
+    pub async fn stop(&self, timeout: Duration) -> Result<(), LifecycleError> {
+        let _operation = self.operation.lock().await;
+        let (runtime, monitor) = {
+            let mut status = self.status.lock().await;
+            match status.state {
+                ProcessState::Stopped => (None, status.monitor.take()),
+                ProcessState::Starting | ProcessState::Stopping => {
+                    return Err(LifecycleError::InvalidTransition {
+                        from: status.state,
+                        to: ProcessState::Stopping,
+                    });
+                }
+                ProcessState::Running | ProcessState::Failed => {
+                    if status.runtime.is_none() {
+                        status.transition(ProcessState::Stopped)?;
+                        (None, status.monitor.take())
+                    } else {
+                        status.transition(ProcessState::Stopping)?;
+                        (status.runtime.clone(), status.monitor.take())
+                    }
+                }
+            }
+        };
+        if let Err(error) = abort_monitor(monitor).await {
+            if runtime.is_some() {
+                let error = error
+                    .adapter_error(self.service.id(), AdapterOperation::Stop)
+                    .unwrap_or_else(|| {
+                        AdapterError::new(
+                            self.service.id().clone(),
+                            AdapterOperation::Stop,
+                            AdapterErrorKind::Other,
+                            error.to_string(),
+                            false,
+                        )
+                    });
+                self.fail_stop(error.clone()).await?;
+            }
+            return Err(error);
+        }
+
+        let Some(runtime) = runtime else {
+            return Ok(());
+        };
+        let deadline = Instant::now() + timeout;
+        let stop_result = tokio::time::timeout_at(
+            deadline,
+            self.adapter
+                .stop(&runtime, deadline.saturating_duration_since(Instant::now())),
+        )
+        .await;
+        match stop_result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                self.fail_stop(error.clone()).await?;
+                return Err(LifecycleError::Adapter(error));
+            }
+            Err(_) => {
+                let error = AdapterError::new(
+                    self.service.id().clone(),
+                    AdapterOperation::Stop,
+                    AdapterErrorKind::Timeout,
+                    "Timed out stopping service process",
+                    true,
+                );
+                self.fail_stop(error).await?;
+                return Err(LifecycleError::Timeout { phase: "stop" });
+            }
+        }
+
+        let exit = match tokio::time::timeout_at(deadline, runtime.wait_for_exit()).await {
+            Ok(Ok(exit)) => exit,
+            Ok(Err(error)) => {
+                self.fail_stop(error.clone()).await?;
+                return Err(LifecycleError::Adapter(error));
+            }
+            Err(_) => {
+                let error = AdapterError::new(
+                    self.service.id().clone(),
+                    AdapterOperation::Wait,
+                    AdapterErrorKind::Timeout,
+                    "Timed out waiting for stopped service process",
+                    true,
+                );
+                self.fail_stop(error).await?;
+                return Err(LifecycleError::Timeout { phase: "exit wait" });
+            }
+        };
+
+        let mut status = self.status.lock().await;
+        status.transition(ProcessState::Stopped)?;
+        status.runtime = None;
+        status.last_exit = Some(exit);
+        status.last_error = None;
+        Ok(())
+    }
+
+    pub async fn state(&self) -> ProcessState {
+        self.status.lock().await.state
+    }
+
+    pub async fn process_identity(&self) -> Option<ProcessIdentity> {
+        self.status.lock().await.identity.clone()
+    }
+
+    pub async fn runtime_info(&self) -> Option<RuntimeInfo> {
+        self.status
+            .lock()
+            .await
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.runtime_info())
+    }
+
+    pub async fn last_exit(&self) -> Option<ProcessExit> {
+        self.status.lock().await.last_exit.clone()
+    }
+
+    pub async fn last_error(&self) -> Option<AdapterError> {
+        self.status.lock().await.last_error.clone()
+    }
+
+    fn monitor_exit(
+        &self,
+        generation: u64,
+        identity: ProcessIdentity,
+        runtime: Arc<A::Runtime>,
+    ) -> JoinHandle<()> {
+        let status = self.status.clone();
+        let shutdown = self.monitor_shutdown.clone();
+        let service_id = self.service.id().clone();
+        tokio::spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return,
+                result = runtime.wait_for_exit() => result,
+            };
+
+            let mut status = status.lock().await;
+            if status.generation != generation
+                || status.identity.as_ref() != Some(&identity)
+                || status.state != ProcessState::Running
+            {
+                return;
+            }
+
+            match result {
+                Ok(exit) => {
+                    status.runtime = None;
+                    status.last_exit = Some(exit.clone());
+                    if exit.success {
+                        record_monitor_transition(&mut status, ProcessState::Stopped, &service_id);
+                    } else {
+                        record_monitor_transition(&mut status, ProcessState::Failed, &service_id);
+                        status.last_error = Some(AdapterError::new(
+                            service_id.clone(),
+                            AdapterOperation::Wait,
+                            AdapterErrorKind::Other,
+                            format!("Service process exited with code {:?}", exit.code),
+                            false,
+                        ));
+                    }
+                }
+                Err(error) => {
+                    record_monitor_transition(&mut status, ProcessState::Failed, &service_id);
+                    status.last_error = Some(error);
+                }
+            }
+        })
+    }
+
+    async fn finish_cancelled_start(&self, generation: u64) -> Result<(), LifecycleError> {
+        let mut status = self.status.lock().await;
+        if status.generation == generation && status.state == ProcessState::Starting {
+            status.transition(ProcessState::Stopping)?;
+            status.transition(ProcessState::Stopped)?;
+        }
+        Ok(())
+    }
+
+    async fn fail_start(
+        &self,
+        generation: u64,
+        error: &LifecycleError,
+    ) -> Result<(), LifecycleError> {
+        let mut status = self.status.lock().await;
+        if status.generation == generation && status.state == ProcessState::Starting {
+            status.transition(ProcessState::Failed)?;
+            let operation = match error {
+                LifecycleError::Timeout { phase: "prepare" } => AdapterOperation::Prepare,
+                _ => AdapterOperation::Start,
+            };
+            status.last_error = error.adapter_error(self.service.id(), operation);
+        }
+        Ok(())
+    }
+
+    async fn fail_stop(&self, error: AdapterError) -> Result<(), LifecycleError> {
+        let mut status = self.status.lock().await;
+        if status.state == ProcessState::Stopping {
+            status.transition(ProcessState::Failed)?;
+            status.last_error = Some(error);
+        }
+        Ok(())
+    }
+}
+
+impl<A: ServiceAdapter> Drop for ServiceLifecycle<A> {
+    fn drop(&mut self) {
+        self.monitor_shutdown.cancel();
+    }
+}
+
+impl LifecycleError {
+    fn adapter_error(
+        &self,
+        service_id: &ServiceId,
+        operation: AdapterOperation,
+    ) -> Option<AdapterError> {
+        match self {
+            Self::Adapter(error) => Some(error.clone()),
+            Self::Timeout { phase } => Some(AdapterError::new(
+                service_id.clone(),
+                operation,
+                AdapterErrorKind::Timeout,
+                format!("Service operation timed out during {phase}"),
+                true,
+            )),
+            Self::ProcessIdentityUnavailable | Self::MonitorFailed => Some(AdapterError::new(
+                service_id.clone(),
+                operation,
+                AdapterErrorKind::Other,
+                self.to_string(),
+                false,
+            )),
+            _ => None,
+        }
+    }
+}
+
+async fn cancellable_deadline<T, F>(
+    deadline: Instant,
+    cancellation: &CancellationToken,
+    phase: &'static str,
+    future: F,
+) -> Result<T, LifecycleError>
+where
+    F: Future<Output = Result<T, AdapterError>> + Send,
+{
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(LifecycleError::Cancelled),
+        result = tokio::time::timeout_at(deadline, future) => match result {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => Err(LifecycleError::Adapter(error)),
+            Err(_) => Err(LifecycleError::Timeout { phase }),
+        },
+    }
+}
+
+async fn abort_monitor(monitor: Option<JoinHandle<()>>) -> Result<(), LifecycleError> {
+    if let Some(monitor) = monitor {
+        monitor.abort();
+        if monitor.await.is_err_and(|error| !error.is_cancelled()) {
+            return Err(LifecycleError::MonitorFailed);
+        }
+    }
+    Ok(())
+}
+
+fn record_monitor_transition<R>(
+    status: &mut LifecycleStatus<R>,
+    next: ProcessState,
+    service_id: &ServiceId,
+) {
+    if let Err(error) = status.transition(next) {
+        status.last_error = Some(AdapterError::new(
+            service_id.clone(),
+            AdapterOperation::Wait,
+            AdapterErrorKind::Other,
+            error.to_string(),
+            false,
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, future::pending};
+
+    use super::*;
+    use crate::{
+        domain::{
+            AdapterKind, CommandSpec, EnvironmentValue, HealthStatus, ProcessIdentity, RuntimeInfo,
+            ServiceId,
+        },
+        infrastructure::NativeProcessAdapter,
+    };
+
+    fn helper_service(environment: BTreeMap<String, EnvironmentValue>) -> Service {
+        Service::new(
+            ServiceId::new("lifecycle-test").expect("service ID should be valid"),
+            "Lifecycle test",
+            AdapterKind::NativeProcess,
+            CommandSpec::new(
+                std::env::current_exe().expect("test executable should be available"),
+                vec![
+                    "--exact".to_owned(),
+                    "infrastructure::native_process::tests::child_process_helper".to_owned(),
+                    "--ignored".to_owned(),
+                    "--nocapture".to_owned(),
+                ],
+            )
+            .expect("command should be valid"),
+            None,
+            environment,
+            true,
+            Vec::new(),
+        )
+        .expect("service should be valid")
+    }
+
+    fn marker(name: &str) -> (String, EnvironmentValue) {
+        (name.to_owned(), EnvironmentValue::Literal("1".to_owned()))
+    }
+
+    async fn wait_for_state<A: ServiceAdapter>(
+        lifecycle: &ServiceLifecycle<A>,
+        expected: ProcessState,
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lifecycle.state().await == expected {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("lifecycle should reach expected state");
+    }
+
+    #[tokio::test]
+    async fn tracks_identity_and_normal_process_exit() {
+        let lifecycle = ServiceLifecycle::new(
+            helper_service(BTreeMap::from([marker("DEVDECK_PROCESS_TEST_CHILD")])),
+            NativeProcessAdapter,
+        );
+        let identity = lifecycle
+            .start(Duration::from_secs(5), &CancellationToken::new())
+            .await
+            .expect("service should start");
+
+        wait_for_state(&lifecycle, ProcessState::Stopped).await;
+        assert_eq!(lifecycle.process_identity().await, Some(identity.clone()));
+        assert!(identity.process_id.is_some());
+        assert_eq!(
+            lifecycle.last_exit().await,
+            Some(ProcessExit {
+                code: Some(0),
+                success: true,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn records_failed_exit_and_allows_stopping_failed_service() {
+        let lifecycle = ServiceLifecycle::new(
+            helper_service(BTreeMap::from([
+                marker("DEVDECK_PROCESS_TEST_CHILD"),
+                marker("DEVDECK_PROCESS_TEST_FAIL"),
+            ])),
+            NativeProcessAdapter,
+        );
+        lifecycle
+            .start(Duration::from_secs(5), &CancellationToken::new())
+            .await
+            .expect("service should start");
+
+        wait_for_state(&lifecycle, ProcessState::Failed).await;
+        assert_eq!(
+            lifecycle.last_exit().await,
+            Some(ProcessExit {
+                code: Some(17),
+                success: false,
+            })
+        );
+        assert!(lifecycle.last_error().await.is_some());
+        lifecycle
+            .stop(Duration::from_secs(5))
+            .await
+            .expect("failed service with exited process should stop");
+        assert_eq!(lifecycle.state().await, ProcessState::Stopped);
+    }
+
+    #[tokio::test]
+    async fn retries_stop_after_timeout_and_releases_runtime_on_exit() {
+        let (exit_sender, exit_receiver) = watch::channel(None);
+        let lifecycle = ServiceLifecycle::new(
+            helper_service(BTreeMap::new()),
+            RetryStopAdapter {
+                exit_sender,
+                stop_attempts: Arc::default(),
+            },
+        );
+        lifecycle
+            .start(Duration::from_secs(5), &CancellationToken::new())
+            .await
+            .expect("service should start");
+
+        assert_eq!(
+            lifecycle.stop(Duration::from_millis(1)).await,
+            Err(LifecycleError::Timeout { phase: "stop" })
+        );
+        assert_eq!(lifecycle.state().await, ProcessState::Failed);
+        assert!(lifecycle.runtime_info().await.is_some());
+
+        lifecycle
+            .stop(Duration::from_secs(1))
+            .await
+            .expect("retry should stop service");
+        assert_eq!(lifecycle.state().await, ProcessState::Stopped);
+        assert!(lifecycle.runtime_info().await.is_none());
+        drop(exit_receiver);
+    }
+
+    #[tokio::test]
+    async fn stops_running_process_with_explicit_timeout() {
+        let lifecycle = ServiceLifecycle::new(
+            helper_service(BTreeMap::from([
+                marker("DEVDECK_PROCESS_TEST_CHILD"),
+                marker("DEVDECK_PROCESS_TEST_HOLD"),
+            ])),
+            NativeProcessAdapter,
+        );
+        lifecycle
+            .start(Duration::from_secs(5), &CancellationToken::new())
+            .await
+            .expect("service should start");
+
+        lifecycle
+            .stop(Duration::from_secs(5))
+            .await
+            .expect("service should stop");
+        assert_eq!(lifecycle.state().await, ProcessState::Stopped);
+        assert_eq!(
+            lifecycle.last_exit().await.map(|exit| exit.success),
+            Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_start_returns_to_stopped_state() {
+        let lifecycle = ServiceLifecycle::new(helper_service(BTreeMap::new()), PendingAdapter);
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+
+        assert_eq!(
+            lifecycle.start(Duration::from_secs(1), &cancellation).await,
+            Err(LifecycleError::Cancelled)
+        );
+        assert_eq!(lifecycle.state().await, ProcessState::Stopped);
+    }
+
+    #[tokio::test]
+    async fn start_timeout_moves_service_to_failed_state() {
+        let lifecycle = ServiceLifecycle::new(helper_service(BTreeMap::new()), PendingAdapter);
+
+        assert_eq!(
+            lifecycle
+                .start(Duration::from_millis(10), &CancellationToken::new())
+                .await,
+            Err(LifecycleError::Timeout { phase: "start" })
+        );
+        assert_eq!(lifecycle.state().await, ProcessState::Failed);
+        assert_eq!(
+            lifecycle.last_error().await.map(|error| error.kind),
+            Some(AdapterErrorKind::Timeout)
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_pending_start() {
+        let lifecycle = Arc::new(ServiceLifecycle::new(
+            helper_service(BTreeMap::new()),
+            PendingAdapter,
+        ));
+        let cancellation = CancellationToken::new();
+        let task_lifecycle = lifecycle.clone();
+        let task_cancellation = cancellation.clone();
+        let task = tokio::spawn(async move {
+            task_lifecycle
+                .start(Duration::from_secs(5), &task_cancellation)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        cancellation.cancel();
+
+        assert_eq!(task.await.unwrap(), Err(LifecycleError::Cancelled));
+        assert_eq!(lifecycle.state().await, ProcessState::Stopped);
+    }
+
+    struct PendingAdapter;
+
+    struct RetryStopAdapter {
+        exit_sender: watch::Sender<Option<ProcessExit>>,
+        stop_attempts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct RetryStopRuntime {
+        exit_receiver: watch::Receiver<Option<ProcessExit>>,
+        service_id: ServiceId,
+    }
+
+    impl AdapterRuntime for RetryStopRuntime {
+        fn runtime_info(&self) -> RuntimeInfo {
+            RuntimeInfo {
+                process_id: Some(2),
+                process_identity: Some(ProcessIdentity {
+                    instance_id: 2,
+                    process_id: Some(2),
+                }),
+                endpoints: Vec::new(),
+                exit_code: None,
+            }
+        }
+
+        async fn wait_for_exit(&self) -> Result<ProcessExit, AdapterError> {
+            let mut receiver = self.exit_receiver.clone();
+            loop {
+                if let Some(exit) = receiver.borrow().clone() {
+                    return Ok(exit);
+                }
+                receiver.changed().await.map_err(|_| {
+                    AdapterError::new(
+                        self.service_id.clone(),
+                        AdapterOperation::Wait,
+                        AdapterErrorKind::Other,
+                        "Exit signal closed",
+                        false,
+                    )
+                })?;
+            }
+        }
+    }
+
+    impl ServiceAdapter for RetryStopAdapter {
+        type Prepared = ServiceId;
+        type Runtime = RetryStopRuntime;
+
+        fn kind(&self) -> AdapterKind {
+            AdapterKind::NativeProcess
+        }
+
+        async fn validate(&self, _service: &Service) -> Result<(), AdapterError> {
+            Ok(())
+        }
+
+        async fn prepare(&self, service: &Service) -> Result<Self::Prepared, AdapterError> {
+            Ok(service.id().clone())
+        }
+
+        async fn start(&self, service_id: ServiceId) -> Result<Self::Runtime, AdapterError> {
+            Ok(RetryStopRuntime {
+                exit_receiver: self.exit_sender.subscribe(),
+                service_id,
+            })
+        }
+
+        async fn health_check(
+            &self,
+            _runtime: &Self::Runtime,
+        ) -> Result<Option<HealthStatus>, AdapterError> {
+            Ok(None)
+        }
+
+        async fn stop(
+            &self,
+            _runtime: &Self::Runtime,
+            _timeout: Duration,
+        ) -> Result<(), AdapterError> {
+            if self
+                .stop_attempts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                == 0
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                return Err(AdapterError::new(
+                    ServiceId::new("lifecycle-test").expect("service ID should be valid"),
+                    AdapterOperation::Stop,
+                    AdapterErrorKind::Io,
+                    "First stop attempt failed",
+                    true,
+                ));
+            }
+            self.exit_sender.send_replace(Some(ProcessExit {
+                code: Some(0),
+                success: true,
+            }));
+            Ok(())
+        }
+    }
+
+    struct PendingRuntime;
+
+    impl AdapterRuntime for PendingRuntime {
+        fn runtime_info(&self) -> RuntimeInfo {
+            RuntimeInfo {
+                process_id: Some(1),
+                process_identity: Some(ProcessIdentity {
+                    instance_id: 1,
+                    process_id: Some(1),
+                }),
+                endpoints: Vec::new(),
+                exit_code: None,
+            }
+        }
+
+        async fn wait_for_exit(&self) -> Result<ProcessExit, AdapterError> {
+            pending().await
+        }
+    }
+
+    impl ServiceAdapter for PendingAdapter {
+        type Prepared = ();
+        type Runtime = PendingRuntime;
+
+        fn kind(&self) -> AdapterKind {
+            AdapterKind::NativeProcess
+        }
+
+        async fn validate(&self, _service: &Service) -> Result<(), AdapterError> {
+            Ok(())
+        }
+
+        async fn prepare(&self, _service: &Service) -> Result<(), AdapterError> {
+            Ok(())
+        }
+
+        async fn start(&self, _prepared: ()) -> Result<Self::Runtime, AdapterError> {
+            pending().await
+        }
+
+        async fn health_check(
+            &self,
+            _runtime: &Self::Runtime,
+        ) -> Result<Option<HealthStatus>, AdapterError> {
+            Ok(None)
+        }
+
+        async fn stop(
+            &self,
+            _runtime: &Self::Runtime,
+            _timeout: Duration,
+        ) -> Result<(), AdapterError> {
+            Ok(())
+        }
+    }
+}

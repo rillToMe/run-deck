@@ -12,6 +12,7 @@ pub enum AdapterOperation {
     Start,
     HealthCheck,
     Stop,
+    Wait,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -63,8 +64,21 @@ pub struct ServiceEndpoint {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub instance_id: u64,
+    pub process_id: Option<u32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProcessExit {
+    pub code: Option<i32>,
+    pub success: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuntimeInfo {
     pub process_id: Option<u32>,
+    pub process_identity: Option<ProcessIdentity>,
     pub endpoints: Vec<ServiceEndpoint>,
     pub exit_code: Option<i32>,
 }
@@ -78,11 +92,13 @@ pub enum HealthStatus {
 
 pub trait AdapterRuntime: Send + Sync {
     fn runtime_info(&self) -> RuntimeInfo;
+
+    fn wait_for_exit(&self) -> impl Future<Output = Result<ProcessExit, AdapterError>> + Send + '_;
 }
 
 pub trait ServiceAdapter: Send + Sync {
     type Prepared: Send;
-    type Runtime: AdapterRuntime;
+    type Runtime: AdapterRuntime + 'static;
 
     fn kind(&self) -> AdapterKind;
 
@@ -108,7 +124,7 @@ pub trait ServiceAdapter: Send + Sync {
 
     fn stop<'a>(
         &'a self,
-        runtime: &'a mut Self::Runtime,
+        runtime: &'a Self::Runtime,
         timeout: Duration,
     ) -> impl Future<Output = Result<(), AdapterError>> + Send + 'a;
 }
