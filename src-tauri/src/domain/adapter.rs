@@ -75,6 +75,19 @@ pub struct ProcessExit {
     pub success: bool,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProcessOutput {
+    pub stream: OutputStream,
+    pub bytes: Vec<u8>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuntimeInfo {
     pub process_id: Option<u32>,
@@ -94,6 +107,18 @@ pub trait AdapterRuntime: Send + Sync {
     fn runtime_info(&self) -> RuntimeInfo;
 
     fn wait_for_exit(&self) -> impl Future<Output = Result<ProcessExit, AdapterError>> + Send + '_;
+
+    fn next_output(&self) -> impl Future<Output = Option<ProcessOutput>> + Send + '_ {
+        async { None }
+    }
+
+    fn dropped_output_bytes(&self) -> u64 {
+        0
+    }
+
+    fn total_output_bytes(&self) -> u64 {
+        0
+    }
 }
 
 pub trait ServiceAdapter: Send + Sync {

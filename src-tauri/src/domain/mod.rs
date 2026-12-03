@@ -4,8 +4,8 @@ mod error;
 mod model;
 
 pub use adapter::{
-    AdapterError, AdapterErrorKind, AdapterOperation, AdapterRuntime, HealthStatus, ProcessExit,
-    ProcessIdentity, RuntimeInfo, ServiceAdapter, ServiceEndpoint,
+    AdapterError, AdapterErrorKind, AdapterOperation, AdapterRuntime, HealthStatus, OutputStream,
+    ProcessExit, ProcessIdentity, ProcessOutput, RuntimeInfo, ServiceAdapter, ServiceEndpoint,
 };
 pub use configuration::{CURRENT_SCHEMA_VERSION, ConfigurationError, ProjectConfiguration};
 pub use error::DomainError;

@@ -9,7 +9,7 @@ use tokio::{
 
 use crate::domain::{
     AdapterError, AdapterErrorKind, AdapterOperation, AdapterRuntime, ProcessExit, ProcessIdentity,
-    ProcessState, RuntimeInfo, Service, ServiceAdapter, ServiceId,
+    ProcessOutput, ProcessState, RuntimeInfo, Service, ServiceAdapter, ServiceId,
 };
 
 #[derive(Clone)]
@@ -140,6 +140,7 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
             status.transition(ProcessState::Starting)?;
             status.generation = status.generation.wrapping_add(1);
             status.identity = None;
+            status.runtime = None;
             status.last_exit = None;
             status.last_error = None;
             (status.generation, status.monitor.take())
@@ -209,7 +210,7 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
             let mut status = self.status.lock().await;
             if status.generation == generation && status.state == ProcessState::Starting {
                 status.transition(ProcessState::Failed)?;
-                status.runtime = cleanup_error.as_ref().map(|_| runtime.clone());
+                status.runtime = Some(runtime.clone());
                 status.last_error = Some(cleanup_error.clone().unwrap_or_else(|| {
                     AdapterError::new(
                         self.service.id().clone(),
@@ -337,7 +338,6 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
 
         let mut status = self.status.lock().await;
         status.transition(ProcessState::Stopped)?;
-        status.runtime = None;
         status.last_exit = Some(exit);
         status.last_error = None;
         Ok(())
@@ -358,6 +358,29 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
             .runtime
             .as_ref()
             .map(|runtime| runtime.runtime_info())
+    }
+
+    pub async fn next_output(&self) -> Option<ProcessOutput> {
+        let runtime = self.status.lock().await.runtime.clone()?;
+        runtime.next_output().await
+    }
+
+    pub async fn dropped_output_bytes(&self) -> u64 {
+        self.status
+            .lock()
+            .await
+            .runtime
+            .as_ref()
+            .map_or(0, |runtime| runtime.dropped_output_bytes())
+    }
+
+    pub async fn total_output_bytes(&self) -> u64 {
+        self.status
+            .lock()
+            .await
+            .runtime
+            .as_ref()
+            .map_or(0, |runtime| runtime.total_output_bytes())
     }
 
     pub async fn last_exit(&self) -> Option<ProcessExit> {
@@ -394,7 +417,6 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
 
             match result {
                 Ok(exit) => {
-                    status.runtime = None;
                     status.last_exit = Some(exit.clone());
                     if exit.success {
                         record_monitor_transition(&mut status, ProcessState::Stopped, &service_id);
@@ -591,7 +613,13 @@ mod tests {
     #[tokio::test]
     async fn tracks_identity_and_normal_process_exit() {
         let lifecycle = ServiceLifecycle::new(
-            helper_service(BTreeMap::from([marker("DEVDECK_PROCESS_TEST_CHILD")])),
+            helper_service(BTreeMap::from([
+                marker("DEVDECK_PROCESS_TEST_CHILD"),
+                (
+                    "DEVDECK_PROCESS_TEST_OUTPUT".to_owned(),
+                    EnvironmentValue::Literal("small".to_owned()),
+                ),
+            ])),
             NativeProcessAdapter,
         );
         let identity = lifecycle
@@ -608,6 +636,28 @@ mod tests {
                 code: Some(0),
                 success: true,
             })
+        );
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        while let Some(output) = lifecycle.next_output().await {
+            match output.stream {
+                crate::domain::OutputStream::Stdout => stdout.extend(output.bytes),
+                crate::domain::OutputStream::Stderr => stderr.extend(output.bytes),
+            }
+        }
+        assert!(
+            stdout
+                .windows(b"stdout marker\n".len())
+                .any(|bytes| bytes == b"stdout marker\n")
+        );
+        assert!(
+            stderr
+                .windows(b"stderr marker\n".len())
+                .any(|bytes| bytes == b"stderr marker\n")
+        );
+        assert_eq!(
+            lifecycle.total_output_bytes().await,
+            (stdout.len() + stderr.len()) as u64
         );
     }
 
@@ -642,7 +692,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retries_stop_after_timeout_and_releases_runtime_on_exit() {
+    async fn retries_stop_after_timeout_and_preserves_runtime_output() {
         let (exit_sender, exit_receiver) = watch::channel(None);
         let lifecycle = ServiceLifecycle::new(
             helper_service(BTreeMap::new()),
@@ -668,7 +718,7 @@ mod tests {
             .await
             .expect("retry should stop service");
         assert_eq!(lifecycle.state().await, ProcessState::Stopped);
-        assert!(lifecycle.runtime_info().await.is_none());
+        assert!(lifecycle.runtime_info().await.is_some());
         drop(exit_receiver);
     }
 

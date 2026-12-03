@@ -2,27 +2,40 @@ use std::{
     collections::HashSet,
     env, fs, io,
     path::{Component, Path, PathBuf},
+    process::Stdio,
     sync::{
-        Mutex, PoisonError,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
 
-use tokio::process::{Child, Command};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::{Child, Command},
+    sync::mpsc,
+    task::JoinHandle,
+};
 
 use crate::domain::{
     AdapterError, AdapterErrorKind, AdapterKind, AdapterOperation, AdapterRuntime, HealthStatus,
-    ProcessExit, ProcessIdentity, RuntimeInfo, Service, ServiceAdapter, ServiceId,
+    OutputStream, ProcessExit, ProcessIdentity, ProcessOutput, RuntimeInfo, Service,
+    ServiceAdapter, ServiceId,
 };
 
 static NEXT_PROCESS_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+const OUTPUT_CHANNEL_CAPACITY: usize = 128;
+const OUTPUT_READ_BUFFER_SIZE: usize = 4096;
 
 pub struct NativeProcessAdapter;
 
 pub struct NativeProcessRuntime {
     child: tokio::sync::Mutex<Child>,
     info: Mutex<RuntimeInfo>,
+    output: tokio::sync::Mutex<mpsc::Receiver<ProcessOutput>>,
+    output_readers: tokio::sync::Mutex<Vec<JoinHandle<Result<(), AdapterError>>>>,
+    dropped_output_bytes: Arc<AtomicU64>,
+    total_output_bytes: Arc<AtomicU64>,
     service_id: ServiceId,
 }
 
@@ -39,6 +52,18 @@ impl AdapterRuntime for NativeProcessRuntime {
             .clone()
     }
 
+    async fn next_output(&self) -> Option<ProcessOutput> {
+        self.output.lock().await.recv().await
+    }
+
+    fn dropped_output_bytes(&self) -> u64 {
+        self.dropped_output_bytes.load(Ordering::Relaxed)
+    }
+
+    fn total_output_bytes(&self) -> u64 {
+        self.total_output_bytes.load(Ordering::Relaxed)
+    }
+
     async fn wait_for_exit(&self) -> Result<ProcessExit, AdapterError> {
         let status = self.child.lock().await.wait().await.map_err(|error| {
             AdapterError::new(
@@ -49,6 +74,30 @@ impl AdapterRuntime for NativeProcessRuntime {
                 false,
             )
         })?;
+        let readers = std::mem::take(&mut *self.output_readers.lock().await);
+        let mut read_error = None;
+        for reader in readers {
+            match reader.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    read_error.get_or_insert(error);
+                }
+                Err(error) => {
+                    read_error.get_or_insert_with(|| {
+                        AdapterError::new(
+                            self.service_id.clone(),
+                            AdapterOperation::Wait,
+                            AdapterErrorKind::Other,
+                            format!("Process output reader failed: {error}"),
+                            false,
+                        )
+                    });
+                }
+            };
+        }
+        if let Some(error) = read_error {
+            return Err(error);
+        }
         let exit = ProcessExit {
             code: status.code(),
             success: status.success(),
@@ -77,6 +126,7 @@ impl ServiceAdapter for NativeProcessAdapter {
         let mut command = Command::new(validated.executable);
         command.args(service.command().arguments());
         command.kill_on_drop(true);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(working_directory) = validated.working_directory {
             command.current_dir(working_directory);
         }
@@ -90,7 +140,7 @@ impl ServiceAdapter for NativeProcessAdapter {
 
     async fn start(&self, mut prepared: Self::Prepared) -> Result<Self::Runtime, AdapterError> {
         let service_id = prepared.service_id;
-        let child = prepared.command.spawn().map_err(|error| {
+        let mut child = prepared.command.spawn().map_err(|error| {
             AdapterError::new(
                 service_id.clone(),
                 AdapterOperation::Start,
@@ -104,6 +154,45 @@ impl ServiceAdapter for NativeProcessAdapter {
             instance_id: NEXT_PROCESS_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             process_id,
         };
+        let stdout = child.stdout.take().ok_or_else(|| {
+            AdapterError::new(
+                service_id.clone(),
+                AdapterOperation::Start,
+                AdapterErrorKind::Other,
+                "Native process stdout pipe was not created",
+                false,
+            )
+        })?;
+        let stderr = child.stderr.take().ok_or_else(|| {
+            AdapterError::new(
+                service_id.clone(),
+                AdapterOperation::Start,
+                AdapterErrorKind::Other,
+                "Native process stderr pipe was not created",
+                false,
+            )
+        })?;
+        let (output_sender, output_receiver) = mpsc::channel(OUTPUT_CHANNEL_CAPACITY);
+        let dropped_output_bytes = Arc::new(AtomicU64::new(0));
+        let total_output_bytes = Arc::new(AtomicU64::new(0));
+        let output_readers = vec![
+            spawn_output_reader(
+                stdout,
+                OutputStream::Stdout,
+                output_sender.clone(),
+                dropped_output_bytes.clone(),
+                total_output_bytes.clone(),
+                service_id.clone(),
+            ),
+            spawn_output_reader(
+                stderr,
+                OutputStream::Stderr,
+                output_sender,
+                dropped_output_bytes.clone(),
+                total_output_bytes.clone(),
+                service_id.clone(),
+            ),
+        ];
 
         Ok(NativeProcessRuntime {
             child: tokio::sync::Mutex::new(child),
@@ -113,6 +202,10 @@ impl ServiceAdapter for NativeProcessAdapter {
                 endpoints: Vec::new(),
                 exit_code: None,
             }),
+            output: tokio::sync::Mutex::new(output_receiver),
+            output_readers: tokio::sync::Mutex::new(output_readers),
+            dropped_output_bytes,
+            total_output_bytes,
             service_id,
         })
     }
@@ -186,6 +279,46 @@ impl ServiceAdapter for NativeProcessAdapter {
         set_exit_code(&runtime.info, status.code());
         Ok(())
     }
+}
+
+fn spawn_output_reader<R>(
+    mut reader: R,
+    stream: OutputStream,
+    sender: mpsc::Sender<ProcessOutput>,
+    dropped_output_bytes: Arc<AtomicU64>,
+    total_output_bytes: Arc<AtomicU64>,
+    service_id: ServiceId,
+) -> JoinHandle<Result<(), AdapterError>>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut buffer = vec![0; OUTPUT_READ_BUFFER_SIZE];
+        loop {
+            let bytes_read = reader.read(&mut buffer).await.map_err(|error| {
+                AdapterError::new(
+                    service_id.clone(),
+                    AdapterOperation::Wait,
+                    process_io_error_kind(&error),
+                    format!("Failed reading native process {stream:?}: {error}"),
+                    false,
+                )
+            })?;
+            if bytes_read == 0 {
+                return Ok(());
+            }
+            total_output_bytes.fetch_add(bytes_read as u64, Ordering::Relaxed);
+
+            let output = ProcessOutput {
+                stream,
+                bytes: buffer[..bytes_read].to_vec(),
+            };
+            if let Err(error) = sender.try_send(output) {
+                dropped_output_bytes
+                    .fetch_add(error.into_inner().bytes.len() as u64, Ordering::Relaxed);
+            }
+        }
+    })
 }
 
 struct ValidatedProcess {
@@ -655,6 +788,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn streams_stdout_and_stderr_separately() {
+        let service = configured_service(
+            std::env::current_exe().expect("test executable should be available"),
+            vec![
+                "--exact".to_owned(),
+                "infrastructure::native_process::tests::child_process_helper".to_owned(),
+                "--ignored".to_owned(),
+                "--nocapture".to_owned(),
+            ],
+            None,
+            BTreeMap::from([
+                (
+                    "DEVDECK_PROCESS_TEST_CHILD".to_owned(),
+                    EnvironmentValue::Literal("1".to_owned()),
+                ),
+                (
+                    "DEVDECK_PROCESS_TEST_OUTPUT".to_owned(),
+                    EnvironmentValue::Literal("small".to_owned()),
+                ),
+            ]),
+        );
+        let adapter = NativeProcessAdapter;
+        let runtime = adapter
+            .start(
+                adapter
+                    .prepare(&service)
+                    .await
+                    .expect("process should prepare"),
+            )
+            .await
+            .expect("process should start");
+        assert!(
+            runtime
+                .wait_for_exit()
+                .await
+                .expect("process should exit")
+                .success
+        );
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        while let Some(output) = runtime.next_output().await {
+            match output.stream {
+                OutputStream::Stdout => stdout.extend(output.bytes),
+                OutputStream::Stderr => stderr.extend(output.bytes),
+            }
+        }
+        assert!(
+            stdout
+                .windows(b"stdout marker\n".len())
+                .any(|bytes| bytes == b"stdout marker\n")
+        );
+        assert!(
+            stderr
+                .windows(b"stderr marker\n".len())
+                .any(|bytes| bytes == b"stderr marker\n")
+        );
+        assert_eq!(runtime.dropped_output_bytes(), 0);
+        assert_eq!(
+            runtime.total_output_bytes(),
+            (stdout.len() + stderr.len()) as u64
+        );
+    }
+
+    #[tokio::test]
+    async fn bounds_buffer_and_drains_large_process_output() {
+        let service = configured_service(
+            std::env::current_exe().expect("test executable should be available"),
+            vec![
+                "--exact".to_owned(),
+                "infrastructure::native_process::tests::child_process_helper".to_owned(),
+                "--ignored".to_owned(),
+                "--nocapture".to_owned(),
+            ],
+            None,
+            BTreeMap::from([
+                (
+                    "DEVDECK_PROCESS_TEST_CHILD".to_owned(),
+                    EnvironmentValue::Literal("1".to_owned()),
+                ),
+                (
+                    "DEVDECK_PROCESS_TEST_OUTPUT".to_owned(),
+                    EnvironmentValue::Literal("large".to_owned()),
+                ),
+            ]),
+        );
+        let adapter = NativeProcessAdapter;
+        let runtime = adapter
+            .start(
+                adapter
+                    .prepare(&service)
+                    .await
+                    .expect("process should prepare"),
+            )
+            .await
+            .expect("process should start");
+        assert!(
+            runtime
+                .wait_for_exit()
+                .await
+                .expect("process should exit")
+                .success
+        );
+
+        let mut buffered_bytes = 0;
+        while let Some(output) = runtime.next_output().await {
+            buffered_bytes += output.bytes.len() as u64;
+        }
+        assert!(runtime.dropped_output_bytes() > 0);
+        assert_eq!(
+            buffered_bytes + runtime.dropped_output_bytes(),
+            runtime.total_output_bytes()
+        );
+        assert!(buffered_bytes <= (OUTPUT_CHANNEL_CAPACITY * OUTPUT_READ_BUFFER_SIZE) as u64);
+        assert!(runtime.total_output_bytes() >= (2 * 2 * 1024 * 1024) as u64);
+    }
+
+    #[tokio::test]
     #[ignore]
     async fn child_process_helper() {
         if std::env::var_os("DEVDECK_PROCESS_TEST_CHILD").is_some() {
@@ -673,6 +924,32 @@ mod tests {
             }
             if std::env::var_os("DEVDECK_PROCESS_TEST_FAIL").is_some() {
                 std::process::exit(17);
+            }
+            if let Some(output) = std::env::var_os("DEVDECK_PROCESS_TEST_OUTPUT") {
+                use std::io::Write;
+
+                match output.to_string_lossy().as_ref() {
+                    "small" => {
+                        std::io::stdout()
+                            .write_all(b"stdout marker\n")
+                            .expect("stdout should be writable");
+                        std::io::stderr()
+                            .write_all(b"stderr marker\n")
+                            .expect("stderr should be writable");
+                    }
+                    "large" => {
+                        let chunk = vec![b'x'; OUTPUT_READ_BUFFER_SIZE];
+                        for _ in 0..512 {
+                            std::io::stdout()
+                                .write_all(&chunk)
+                                .expect("stdout should be writable");
+                            std::io::stderr()
+                                .write_all(&chunk)
+                                .expect("stderr should be writable");
+                        }
+                    }
+                    _ => {}
+                }
             }
             if std::env::var_os("DEVDECK_PROCESS_TEST_HOLD").is_some() {
                 tokio::time::sleep(Duration::from_secs(30)).await;
