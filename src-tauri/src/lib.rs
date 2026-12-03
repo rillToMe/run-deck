@@ -23,6 +23,9 @@ pub fn run() -> tauri::Result<()> {
             )
             .map_err(std::io::Error::other)?;
             app.manage(repository);
+            app.manage(std::sync::Arc::new(infrastructure::ProcessLogStore::new(
+                infrastructure::ProcessLogStoreConfig::new(data_dir.join("logs")),
+            )));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

@@ -1,16 +1,35 @@
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use thiserror::Error;
 use tokio::{
-    sync::{Mutex, watch},
+    sync::{Mutex, mpsc, watch},
     task::JoinHandle,
     time::Instant,
 };
 
 use crate::domain::{
     AdapterError, AdapterErrorKind, AdapterOperation, AdapterRuntime, ProcessExit, ProcessIdentity,
-    ProcessOutput, ProcessState, RuntimeInfo, Service, ServiceAdapter, ServiceId,
+    ProcessOutput, ProcessState, ProjectId, RuntimeInfo, Service, ServiceAdapter, ServiceId,
 };
+
+pub trait ProcessOutputSink: Send + Sync {
+    fn persist<'a>(
+        &'a self,
+        project_id: &'a ProjectId,
+        service: &'a Service,
+        output: &'a ProcessOutput,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+}
+
+const LIFECYCLE_OUTPUT_CAPACITY: usize = 128;
 
 #[derive(Clone)]
 pub struct CancellationToken {
@@ -97,16 +116,44 @@ impl<R> LifecycleStatus<R> {
 pub struct ServiceLifecycle<A: ServiceAdapter> {
     adapter: A,
     service: Service,
+    project_id: Option<ProjectId>,
+    output_sink: Option<Arc<dyn ProcessOutputSink>>,
     operation: Mutex<()>,
     status: Arc<Mutex<LifecycleStatus<A::Runtime>>>,
     monitor_shutdown: CancellationToken,
+    output_shutdown: CancellationToken,
+    output_receiver: Mutex<mpsc::Receiver<ProcessOutput>>,
+    output_task: Mutex<Option<JoinHandle<()>>>,
+    output_error: Arc<Mutex<Option<String>>>,
+    dropped_forwarded_output_bytes: Arc<AtomicU64>,
 }
 
 impl<A: ServiceAdapter> ServiceLifecycle<A> {
     pub fn new(service: Service, adapter: A) -> Self {
+        Self::with_output_sink_inner(service, adapter, None, None)
+    }
+
+    pub fn with_output_sink(
+        project_id: ProjectId,
+        service: Service,
+        adapter: A,
+        output_sink: Arc<dyn ProcessOutputSink>,
+    ) -> Self {
+        Self::with_output_sink_inner(service, adapter, Some(project_id), Some(output_sink))
+    }
+
+    fn with_output_sink_inner(
+        service: Service,
+        adapter: A,
+        project_id: Option<ProjectId>,
+        output_sink: Option<Arc<dyn ProcessOutputSink>>,
+    ) -> Self {
+        let (_, output_receiver) = mpsc::channel(1);
         Self {
             adapter,
             service,
+            project_id,
+            output_sink,
             operation: Mutex::new(()),
             status: Arc::new(Mutex::new(LifecycleStatus {
                 state: ProcessState::Stopped,
@@ -118,6 +165,11 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
                 last_error: None,
             })),
             monitor_shutdown: CancellationToken::new(),
+            output_shutdown: CancellationToken::new(),
+            output_receiver: Mutex::new(output_receiver),
+            output_task: Mutex::new(None),
+            output_error: Arc::new(Mutex::new(None)),
+            dropped_forwarded_output_bytes: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -130,13 +182,23 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
         if cancellation.is_cancelled() {
             return Err(LifecycleError::Cancelled);
         }
+        {
+            let status = self.status.lock().await;
+            if status.state == ProcessState::Failed && status.runtime.is_some() {
+                return Err(LifecycleError::ProcessStillManaged);
+            }
+            if !status.state.can_transition_to(ProcessState::Starting) {
+                return Err(LifecycleError::InvalidTransition {
+                    from: status.state,
+                    to: ProcessState::Starting,
+                });
+            }
+        }
+        self.finish_output_capture().await;
         let deadline = Instant::now() + timeout;
 
         let (generation, previous_monitor) = {
             let mut status = self.status.lock().await;
-            if status.state == ProcessState::Failed && status.runtime.is_some() {
-                return Err(LifecycleError::ProcessStillManaged);
-            }
             status.transition(ProcessState::Starting)?;
             status.generation = status.generation.wrapping_add(1);
             status.identity = None;
@@ -149,6 +211,8 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
             self.fail_start(generation, &error).await?;
             return Err(error);
         }
+        while self.output_receiver.lock().await.try_recv().is_ok() {}
+        *self.output_error.lock().await = None;
 
         let prepared = match cancellable_deadline(
             deadline,
@@ -232,6 +296,42 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
             status.identity = Some(identity.clone());
             status.runtime = Some(runtime.clone());
         }
+
+        let (output_sender, output_receiver) = mpsc::channel(LIFECYCLE_OUTPUT_CAPACITY);
+        *self.output_receiver.lock().await = output_receiver;
+        let output_runtime = runtime.clone();
+        let output_service = self.service.clone();
+        let output_sink = self.output_sink.clone();
+        let project_id = self.project_id.clone();
+        let output_error = self.output_error.clone();
+        let dropped_forwarded_output_bytes = self.dropped_forwarded_output_bytes.clone();
+        let output_shutdown = self.output_shutdown.clone();
+        let output_task = tokio::spawn(async move {
+            loop {
+                let output = tokio::select! {
+                    biased;
+                    _ = output_shutdown.cancelled() => return,
+                    output = output_runtime.next_output() => output,
+                };
+                let Some(output) = output else {
+                    return;
+                };
+                if let (Some(sink), Some(project_id)) = (&output_sink, &project_id)
+                    && let Err(error) = sink.persist(project_id, &output_service, &output).await
+                {
+                    *output_error.lock().await = Some(error);
+                }
+                if let Err(error) = output_sender.try_send(output) {
+                    let dropped_output = match error {
+                        mpsc::error::TrySendError::Full(output)
+                        | mpsc::error::TrySendError::Closed(output) => output,
+                    };
+                    dropped_forwarded_output_bytes
+                        .fetch_add(dropped_output.bytes.len() as u64, Ordering::Relaxed);
+                }
+            }
+        });
+        *self.output_task.lock().await = Some(output_task);
 
         let monitor = self.monitor_exit(generation, identity.clone(), runtime);
         let mut status = self.status.lock().await;
@@ -361,17 +461,22 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
     }
 
     pub async fn next_output(&self) -> Option<ProcessOutput> {
-        let runtime = self.status.lock().await.runtime.clone()?;
-        runtime.next_output().await
+        self.output_receiver.lock().await.recv().await
+    }
+
+    pub async fn last_output_error(&self) -> Option<String> {
+        self.output_error.lock().await.clone()
     }
 
     pub async fn dropped_output_bytes(&self) -> u64 {
-        self.status
+        let runtime_dropped = self
+            .status
             .lock()
             .await
             .runtime
             .as_ref()
-            .map_or(0, |runtime| runtime.dropped_output_bytes())
+            .map_or(0, |runtime| runtime.dropped_output_bytes());
+        runtime_dropped.saturating_add(self.dropped_forwarded_output_bytes.load(Ordering::Relaxed))
     }
 
     pub async fn total_output_bytes(&self) -> u64 {
@@ -473,11 +578,22 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
         }
         Ok(())
     }
+
+    async fn finish_output_capture(&self) {
+        let output_task = self.output_task.lock().await.take();
+        if let Some(output_task) = output_task {
+            let _ = output_task.await;
+        }
+    }
 }
 
 impl<A: ServiceAdapter> Drop for ServiceLifecycle<A> {
     fn drop(&mut self) {
         self.monitor_shutdown.cancel();
+        self.output_shutdown.cancel();
+        if let Some(output_task) = self.output_task.get_mut().take() {
+            output_task.abort();
+        }
     }
 }
 
@@ -561,10 +677,10 @@ mod tests {
     use super::*;
     use crate::{
         domain::{
-            AdapterKind, CommandSpec, EnvironmentValue, HealthStatus, ProcessIdentity, RuntimeInfo,
-            ServiceId,
+            AdapterKind, CommandSpec, EnvironmentValue, HealthStatus, ProcessIdentity, ProjectId,
+            RuntimeInfo, ServiceId,
         },
-        infrastructure::NativeProcessAdapter,
+        infrastructure::{NativeProcessAdapter, ProcessLogStore, ProcessLogStoreConfig},
     };
 
     fn helper_service(environment: BTreeMap<String, EnvironmentValue>) -> Service {
@@ -659,6 +775,51 @@ mod tests {
             lifecycle.total_output_bytes().await,
             (stdout.len() + stderr.len()) as u64
         );
+    }
+
+    #[tokio::test]
+    async fn automatically_persists_process_output_from_lifecycle() {
+        let directory =
+            std::env::temp_dir().join(format!("devdeck-lifecycle-logs-{}", std::process::id()));
+        let store = Arc::new(ProcessLogStore::new(ProcessLogStoreConfig::new(&directory)));
+        let lifecycle = ServiceLifecycle::with_output_sink(
+            ProjectId::new("project-alpha").expect("project ID should be valid"),
+            helper_service(BTreeMap::from([
+                marker("DEVDECK_PROCESS_TEST_CHILD"),
+                (
+                    "DEVDECK_PROCESS_TEST_OUTPUT".to_owned(),
+                    EnvironmentValue::Literal("small".to_owned()),
+                ),
+            ])),
+            NativeProcessAdapter,
+            store,
+        );
+        lifecycle
+            .start(Duration::from_secs(5), &CancellationToken::new())
+            .await
+            .expect("service should start");
+
+        wait_for_state(&lifecycle, ProcessState::Stopped).await;
+        while lifecycle.next_output().await.is_some() {}
+
+        assert_eq!(lifecycle.last_output_error().await, None);
+        let mut entries = tokio::fs::read_dir(&directory)
+            .await
+            .expect("log directory should be readable");
+        let entry = entries
+            .next_entry()
+            .await
+            .expect("directory read should succeed")
+            .expect("log file should exist");
+        let content = tokio::fs::read_to_string(entry.path())
+            .await
+            .expect("log file should be readable");
+        assert!(content.contains("stdout marker\\n"));
+        assert!(content.contains("stderr marker\\n"));
+        assert!(content.contains("project-alpha"));
+        tokio::fs::remove_dir_all(directory)
+            .await
+            .expect("test log directory should be removed");
     }
 
     #[tokio::test]
