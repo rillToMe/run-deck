@@ -1,0 +1,113 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export type AdapterKind = "native_process" | "ssh_tunnel" | "http_tunnel";
+
+export type EnvironmentValue =
+  | { type: "literal"; value: string }
+  | { type: "secret_ref"; value: string };
+
+export interface ProjectDraft {
+  id: string;
+  name: string;
+  rootDirectory: string;
+  services: ServiceDraft[];
+}
+
+export interface ServiceDraft {
+  id: string;
+  name: string;
+  adapter: AdapterKind;
+  command: {
+    executable: string;
+    arguments: string[];
+  };
+  workingDirectory: string | null;
+  environment: Record<string, EnvironmentValue>;
+  enabled: boolean;
+  dependencies: string[];
+}
+
+export interface ProjectSummary {
+  id: string;
+  name: string;
+  serviceCount: number;
+}
+
+export interface ProjectConfiguration {
+  schema_version: number;
+  project: ProjectDraft;
+}
+
+export type ProjectErrorCode =
+  | "invalid_project"
+  | "project_already_exists"
+  | "project_not_found"
+  | "persistence_failure";
+
+export class ProjectIpcError extends Error {
+  constructor(
+    readonly code: ProjectErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ProjectIpcError";
+  }
+}
+
+interface IpcErrorPayload {
+  code: ProjectErrorCode;
+  message: string;
+}
+
+function isIpcErrorPayload(error: unknown): error is IpcErrorPayload {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error.code === "invalid_project" ||
+      error.code === "project_already_exists" ||
+      error.code === "project_not_found" ||
+      error.code === "persistence_failure") &&
+    "message" in error &&
+    typeof error.message === "string"
+  );
+}
+
+export async function greet(name: string): Promise<string> {
+  return invoke<string>("greet", { name });
+}
+
+export async function validateProject(project: ProjectDraft): Promise<ProjectSummary> {
+  return invokeProject("validate_project", { project });
+}
+
+async function invokeProject<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  try {
+    return await invoke<T>(command, args);
+  } catch (error: unknown) {
+    if (isIpcErrorPayload(error)) {
+      throw new ProjectIpcError(error.code, error.message);
+    }
+    throw error;
+  }
+}
+
+export function createProject(project: ProjectDraft): Promise<ProjectSummary> {
+  return invokeProject("create_project", { project });
+}
+
+export function updateProject(project: ProjectDraft): Promise<ProjectSummary> {
+  return invokeProject("update_project", { project });
+}
+
+export function listProjects(): Promise<ProjectSummary[]> {
+  return invokeProject("list_projects");
+}
+
+export function selectProject(id: string): Promise<ProjectConfiguration> {
+  return invokeProject("select_project", { id });
+}
+
+export function removeProject(id: string): Promise<void> {
+  return invokeProject("remove_project", { id });
+}

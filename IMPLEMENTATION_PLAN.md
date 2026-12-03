@@ -231,7 +231,8 @@ Checklist ini melacak pekerjaan yang perlu dibuat. Tandai selesai setelah implem
 
 ### Fase 0 — Keputusan dan baseline
 
-- [ ] Konfirmasi lokasi/nama spesifikasi kanonis dan batas fitur MVP.
+- [x] Tetapkan nama produk: DevDeck.
+- [ ] Konfirmasi lokasi dan nama dokumen spesifikasi kanonis serta batas fitur MVP.
 - [ ] Dokumentasikan keputusan arsitektur, IPC, state lifecycle, schema konfigurasi, dan isolasi platform.
 - [ ] Tetapkan default timeout, readiness, concurrency, restart, serta retensi log.
 - [ ] Evaluasi tooling dan dependency yang dibutuhkan sebelum menambah library.
@@ -239,11 +240,11 @@ Checklist ini melacak pekerjaan yang perlu dibuat. Tandai selesai setelah implem
 ### Fase 1 — Fondasi aplikasi
 
 - [x] Bootstrap Tauri 2, Rust/Tokio, React, TypeScript strict, Vite, dan Tailwind CSS 4.
-- [ ] Buat model domain Project dan Service serta kontrak error/adapter.
-- [ ] Buat typed application use cases dan batas typed IPC.
-- [ ] Buat SQLite repository dan migration versioned.
-- [ ] Buat konfigurasi bertipe, versioned, dan tervalidasi.
-- [ ] Buat operasi create/edit/select/remove project tanpa menghapus source directory.
+- [x] Buat model domain Project dan Service serta kontrak error/adapter.
+- [x] Buat use case validasi project dan batas typed IPC Rust/TypeScript.
+- [x] Buat SQLite repository dan migration versioned.
+- [x] Buat konfigurasi bertipe, versioned, dan tervalidasi.
+- [x] Buat operasi create/edit/select/remove project tanpa menghapus source directory.
 
 ### Fase 2 — Proses dan log
 
