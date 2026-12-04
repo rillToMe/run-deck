@@ -1,4 +1,8 @@
 mod error;
+mod project_events;
+
+#[cfg(test)]
+mod tests;
 
 use crate::application::{
     ProjectDraft, ProjectSummary, create_project as create_project_use_case,
@@ -9,6 +13,7 @@ use crate::application::{
 use crate::domain::ProjectConfiguration;
 
 use self::error::IpcError;
+use self::project_events::{ProjectChangeKind, notify_project_change};
 
 #[tauri::command]
 pub fn validate_project(project: ProjectDraft) -> Result<ProjectSummary, IpcError> {
@@ -16,23 +21,29 @@ pub fn validate_project(project: ProjectDraft) -> Result<ProjectSummary, IpcErro
 }
 
 #[tauri::command]
-pub async fn create_project(
+pub async fn create_project<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     repository: tauri::State<'_, crate::infrastructure::SqliteProjectRepository>,
     project: ProjectDraft,
 ) -> Result<ProjectSummary, IpcError> {
-    create_project_use_case(&*repository, project)
+    let summary = create_project_use_case(&*repository, project)
         .await
-        .map_err(Into::into)
+        .map_err(IpcError::from)?;
+    notify_project_change(&app, summary.id(), ProjectChangeKind::Created);
+    Ok(summary)
 }
 
 #[tauri::command]
-pub async fn update_project(
+pub async fn update_project<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     repository: tauri::State<'_, crate::infrastructure::SqliteProjectRepository>,
     project: ProjectDraft,
 ) -> Result<ProjectSummary, IpcError> {
-    update_project_use_case(&*repository, project)
+    let summary = update_project_use_case(&*repository, project)
         .await
-        .map_err(Into::into)
+        .map_err(IpcError::from)?;
+    notify_project_change(&app, summary.id(), ProjectChangeKind::Updated);
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -55,11 +66,14 @@ pub async fn select_project(
 }
 
 #[tauri::command]
-pub async fn remove_project(
+pub async fn remove_project<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     repository: tauri::State<'_, crate::infrastructure::SqliteProjectRepository>,
     id: String,
 ) -> Result<(), IpcError> {
-    remove_project_use_case(&*repository, id)
+    remove_project_use_case(&*repository, id.clone())
         .await
-        .map_err(Into::into)
+        .map_err(IpcError::from)?;
+    notify_project_change(&app, &id, ProjectChangeKind::Removed);
+    Ok(())
 }

@@ -1,58 +1,285 @@
-import { useState } from "react";
-import reactLogo from "./assets/react.svg";
-import { greet as greetFromRust } from "./services/tauri";
-import "./App.css";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { FolderOpen, Play, Plus, RefreshCw, Square } from "lucide-react";
+import {
+  Button,
+  EmptyState,
+  IconButton,
+  LoadingState,
+  Message,
+  SelectField,
+  Tooltip,
+} from "./components/ui";
+import {
+  Sidebar,
+  viewLabels,
+  type WorkspaceView,
+} from "./components/layout/Sidebar";
+import { Dashboard } from "./features/dashboard/Dashboard";
+import { ProjectForm } from "./features/projects/ProjectForm";
+import { ProjectsView } from "./features/projects/ProjectsView";
+import { useProjects } from "./features/projects/useProjects";
+import { ServicesView } from "./features/services/ServicesView";
+import "./styles/workspace.css";
 
 function App() {
-  const [greetMsg, setGreetMsg] = useState("");
-  const [name, setName] = useState("");
+  const workspace = useProjects();
+  const [view, setView] = useState<WorkspaceView>("dashboard");
+  const [selectedServiceId, setSelectedServiceId] = useState<string | null>(
+    null,
+  );
+  const projectSelectRef = useRef<HTMLSelectElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const serviceTrigger = useRef<HTMLButtonElement | null>(null);
+  const project = workspace.project;
+  const disabled =
+    workspace.busy ||
+    workspace.projectState !== "ready" ||
+    workspace.listState !== "ready";
 
-  async function greet() {
-    // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-    setGreetMsg(await greetFromRust(name));
+  useEffect(() => {
+    setSelectedServiceId(null);
+  }, [workspace.selectedId]);
+  useEffect(() => {
+    document.title = `${viewLabels[view]} · DevDeck`;
+  }, [view]);
+
+  function navigate(next: WorkspaceView) {
+    setView(next);
+    heading.current?.focus();
+  }
+
+  function selectService(id: string, trigger: HTMLButtonElement) {
+    serviceTrigger.current = trigger;
+    setSelectedServiceId(id);
+    setView("services");
+  }
+
+  function closeService() {
+    setSelectedServiceId(null);
+    if (serviceTrigger.current?.isConnected) serviceTrigger.current.focus();
+    else heading.current?.focus();
+  }
+
+  const createProjectTrigger = (
+    <ProjectForm
+      trigger={<Button variant="primary">Create a project</Button>}
+      onSave={workspace.save}
+      onSaved={() => setView("dashboard")}
+    />
+  );
+  let content: ReactNode = null;
+  if (view === "projects") {
+    content = (
+      <ProjectsView
+        workspace={workspace}
+        disabled={disabled}
+        returnFocusRef={heading}
+        onOpen={(id) => {
+          workspace.select(id);
+          navigate("dashboard");
+        }}
+      />
+    );
+  } else if (project) {
+    content =
+      view === "dashboard" ? (
+        <Dashboard project={project} onSelectService={selectService} />
+      ) : (
+        <ServicesView
+          project={project}
+          disabled={disabled}
+          selectedId={selectedServiceId}
+          onSelect={selectService}
+          onClose={closeService}
+          onSave={workspace.save}
+          onSaved={setSelectedServiceId}
+          returnFocusRef={heading}
+        />
+      );
+  } else if (
+    workspace.listState === "ready" &&
+    workspace.projectState === "ready"
+  ) {
+    content = (
+      <EmptyState
+        icon={FolderOpen}
+        title="Set up your first project"
+        description="Register an existing source directory, then add the services you use for development."
+        action={createProjectTrigger}
+      />
+    );
   }
 
   return (
-    <main className="mx-auto flex min-h-screen max-w-3xl flex-col items-center justify-center gap-8 px-6 py-12 text-center">
-      <h1 className="text-3xl font-semibold tracking-tight text-neutral-900">
-        Welcome to Tauri + React
-      </h1>
-
-      <div className="flex items-center gap-8">
-        <a href="https://vite.dev" target="_blank" className="inline-flex">
-          <img src="/vite.svg" className="h-20 w-20" alt="Vite logo" />
-        </a>
-        <a href="https://tauri.app" target="_blank" className="inline-flex">
-          <img src="/tauri.svg" className="h-20 w-20" alt="Tauri logo" />
-        </a>
-        <a href="https://react.dev" target="_blank" className="inline-flex">
-          <img src={reactLogo} className="h-20 w-20" alt="React logo" />
-        </a>
-      </div>
-      <p className="text-sm text-neutral-600">Click on the Tauri, Vite, and React logos to learn more.</p>
-
-      <form
-        className="flex w-full max-w-md gap-2"
-        onSubmit={(e) => {
-          e.preventDefault();
-          greet();
-        }}
-      >
-        <input
-          id="greet-input"
-          className="min-w-0 flex-1 rounded-md border border-neutral-300 bg-white px-3 py-2 text-sm text-neutral-950 outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-500"
-          onChange={(e) => setName(e.currentTarget.value)}
-          placeholder="Enter a name..."
-        />
-        <button
-          type="submit"
-          className="rounded-md bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-500"
-        >
-          Greet
-        </button>
-      </form>
-      <p className="text-sm text-neutral-700">{greetMsg}</p>
-    </main>
+    <div className="workspace">
+      <a className="workspace-skip-link" href="#workspace-content">
+        Skip to main content
+      </a>
+      <Sidebar view={view} onNavigate={navigate} disabled={workspace.busy} />
+      <header className="workspace-bar">
+        <div className="workspace-breadcrumb">
+          <span>Workspace</span>
+          <span aria-hidden="true">/</span>
+          <span>{viewLabels[view]}</span>
+        </div>
+        <div className="workspace-bar-actions">
+          <SelectField
+            ref={projectSelectRef}
+            label="Project"
+            value={workspace.selectedId ?? ""}
+            disabled={
+              workspace.busy ||
+              workspace.listState === "loading" ||
+              workspace.projects.length === 0
+            }
+            onChange={(event) => workspace.select(event.currentTarget.value)}
+          >
+            {workspace.projects.length === 0 && (
+              <option value="">
+                {workspace.listState === "loading"
+                  ? "Loading projects…"
+                  : "No project selected"}
+              </option>
+            )}
+            {workspace.projects.map((item) => (
+              <option value={item.id} key={item.id}>
+                {item.name}
+              </option>
+            ))}
+          </SelectField>
+          <Tooltip content="Refresh projects and selected configuration">
+            <IconButton
+              label="Refresh workspace"
+              icon={RefreshCw}
+              variant="ghost"
+              disabled={
+                workspace.busy ||
+                workspace.listState === "loading" ||
+                workspace.projectState === "loading"
+              }
+              onClick={workspace.refresh}
+            />
+          </Tooltip>
+        </div>
+      </header>
+      <main id="workspace-content" className="workspace-content" tabIndex={-1}>
+        <div className="workspace-page-heading">
+          <div>
+            <h1 ref={heading} tabIndex={-1}>
+              {viewLabels[view]}
+            </h1>
+            <p>
+              {view === "projects"
+                ? "Manage your development workspaces."
+                : view === "services"
+                  ? "Inspect and configure the selected project's services."
+                  : "Your selected project at a glance."}
+            </p>
+          </div>
+          <div className="workspace-actions">
+            {view === "dashboard" && project && (
+              <>
+                <Button
+                  disabled
+                  title="Service controls are not available yet."
+                >
+                  <Play aria-hidden="true" />
+                  Run All
+                </Button>
+                <Button
+                  disabled
+                  title="Service controls are not available yet."
+                >
+                  <Square aria-hidden="true" />
+                  Stop All
+                </Button>
+              </>
+            )}
+            <ProjectForm
+              trigger={
+                <Button
+                  variant="primary"
+                  disabled={workspace.busy || workspace.listState === "loading"}
+                >
+                  <Plus aria-hidden="true" />
+                  New project
+                </Button>
+              }
+              onSave={workspace.save}
+              onSaved={() => setView("dashboard")}
+            />
+          </div>
+        </div>
+        {workspace.updatesState === "error" && (
+          <div className="workspace-error">
+            <Message
+              title="Automatic project updates unavailable"
+              tone="warning"
+            >
+              Refresh manually or reconnect to receive project changes.
+            </Message>
+            <Button size="small" onClick={workspace.reconnectUpdates}>
+              Reconnect updates
+            </Button>
+          </div>
+        )}
+        {workspace.listError && (
+          <div className="workspace-error">
+            <Message title="Could not load projects" tone="danger">
+              {workspace.listError}
+            </Message>
+            <Button
+              size="small"
+              disabled={workspace.busy}
+              onClick={workspace.refresh}
+            >
+              Retry loading projects
+            </Button>
+          </div>
+        )}
+        {workspace.projectError && (
+          <div className="workspace-error">
+            <Message title="Could not load selected project" tone="danger">
+              {workspace.projectError}
+            </Message>
+            <Button
+              size="small"
+              disabled={workspace.busy}
+              onClick={workspace.refresh}
+            >
+              Retry selected project
+            </Button>
+          </div>
+        )}
+        {(workspace.listState === "loading" ||
+          workspace.projectState === "loading") && (
+          <LoadingState
+            label={
+              workspace.listState === "loading"
+                ? "Loading projects…"
+                : "Loading project configuration…"
+            }
+          />
+        )}
+        {content}
+      </main>
+      <footer className="workspace-status" aria-label="Application status">
+        <span>
+          {workspace.busy
+            ? "Saving configuration…"
+            : workspace.listState === "loading"
+              ? "Loading workspace…"
+              : workspace.listState === "error"
+                ? "Project list unavailable"
+                : `${workspace.projects.length} ${workspace.projects.length === 1 ? "project" : "projects"} registered`}
+        </span>
+        <span>
+          {project
+            ? `${project.services.length} services configured`
+            : "No project selected"}
+        </span>
+      </footer>
+    </div>
   );
 }
 

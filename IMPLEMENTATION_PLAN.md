@@ -294,12 +294,30 @@ Catatan konkurensi lifecycle:
 
 ### Fase 4 — Antarmuka utama
 
-- [ ] Buat design tokens dan komponen UI reusable sesuai DESIGN.
-- [ ] Buat sidebar, dashboard, project forms, dan service list/detail.
-- [ ] Buat typed frontend IPC service dan pembersihan event subscriptions.
+- [x] Buat design tokens dan komponen UI reusable sesuai DESIGN. (Baru diuji di Windows; Linux/macOS belum diuji.)
+- [x] Buat sidebar, dashboard, project forms, dan service list/detail. (Baru diuji di Windows; Linux/macOS belum diuji.)
+- [x] Buat typed frontend IPC service dan pembersihan event subscriptions. (CRUD dan event konfigurasi diuji di Windows; kontrak runtime mengikuti kontrol layanan.)
 - [ ] Buat kontrol layanan dan Run All/Stop All yang mencerminkan state core.
 - [ ] Buat log viewer read-only dengan filter, search, copy, auto-scroll, dan wrapping.
 - [ ] Tangani ANSI/log tak tepercaya, output besar, keyboard, focus, dan ukuran jendela kecil.
+
+Catatan fondasi UI: `src/styles/tokens.css` menyediakan palet monokrom terang/gelap sesuai `spec/DESIGN.md`, warna semantik, tipografi, spacing, ukuran kontrol, radius, focus, motion, dan layer overlay. Tema mengikuti preferensi OS; atribut `data-theme` pada root memberi override eksplisit. Token sekunder untuk teks dan batas kontrol menjaga kontras pada background aplikasi; warna muted dibatasi untuk konten nonaktif.
+
+Komponen bertipe di `src/components/ui` mencakup button/icon button, input/textarea/select dengan label dan validasi, dialog/confirmation dialog, dropdown, tabs, tooltip, status berlabel dan berikon, pesan, empty state, serta loading state. Radix menangani keyboard dan pengelolaan focus pada interaksi kompleks; Lucide menyediakan ikon konsisten. Komponen menerima state dari caller dan tidak menjalankan proses atau mengarang lifecycle service. Panduan token, kontrak props, dependensi, dan contoh penggunaan tersedia pada `src/components/ui/README.md`.
+
+Katalog development dibuka melalui `npm run dev` dan `http://localhost:1420/?components`; contoh memakai state lokal tanpa IPC dan tidak masuk bundle production. Aplikasi utama memakai sidebar, dashboard, daftar project, form project/service, serta panel detail service. UI menggunakan CRUD project yang sudah tersedia; penyimpanan konfigurasi tidak menjalankan layanan.
+
+Verifikasi fondasi mencakup 20 tes browser Microsoft Edge di Windows: label/error/ref, loading/disabled, keyboard, focus trap/restore, confirmation, busy dialog, menu, tabs, tooltip, rendering teks tak tepercaya, reduced motion, tema OS/override, kontras teks, dan ukuran 1280×800, 800×600, serta 360×640. TypeScript/build, inspeksi visual dua tema, pemeriksaan desain mekanis, dan audit dependency juga dijalankan. Integrasi pada jendela Tauri, Linux, dan macOS belum diuji.
+
+Verifikasi workspace menambah 15 tes browser untuk CRUD, validasi, error/retry, respons pemilihan project yang terlambat, argumen persis, environment references, dependency removal, fokus keyboard, dan ukuran 1280/800/360px. Seluruh 35 tes browser lulus, termasuk regresi fokus direktori yang wajib diisi dan pemulihan fokus setelah membatalkan penghapusan. Dashboard, panel service, dan form juga ditinjau secara visual pada dua tema. Pengujian jendela Tauri dilewati sesuai permintaan pengguna; Linux/macOS belum diuji.
+
+Aktivitas proses, PID, health, execution events, dan jumlah layanan aktif/gagal ditandai belum tersedia. Kontrol Run All/Stop All belum diaktifkan sampai typed IPC runtime terhubung ke state application core. Nilai konfigurasi dan status proses tetap dibedakan; environment values tidak ditampilkan pada panel detail.
+
+Catatan IPC frontend: `src/services/tauri.ts` memetakan nama command ke request/response bertipe. Backend mengirim `devdeck://project-changed` setelah create/update/remove berhasil disimpan, dengan payload versioned yang hanya memuat ID dan jenis perubahan. Frontend memvalidasi payload dan membaca ulang data melalui command; event tidak menjadi sumber konfigurasi ataupun state proses.
+
+Subscription mengembalikan cleanup idempotent yang menonaktifkan callback langsung dan melepas listener meskipun registrasi baru selesai setelah unmount. Loading project tidak menunggu listener; pembacaan ulang setelah registrasi menutup celah perubahan saat setup. Event selama mutation digabungkan menjadi refresh setelah mutation selesai. Kegagalan subscription menyediakan reconnect dan tetap mengizinkan CRUD/refresh manual; kegagalan notifikasi tidak membatalkan write yang sudah tersimpan. Kontrak dan batas perilaku tercatat di `src/services/README.md`.
+
+Verifikasi IPC menambah 10 tes browser untuk pembaruan canonical, pemilihan setelah removal, event selama write, reconnect, payload invalid, Strict Mode, registrasi tertunda, serta cleanup normal/gagal. Total 45 tes browser lulus. Tes IPC Rust memakai runtime uji Tauri dan SQLite nyata tanpa membuka jendela; hasil suite Rust 117 lulus, 0 gagal, 1 helper ignored. TypeScript/build, Clippy `-D warnings`, format file terkait, diff check, pemeriksaan desain, dan audit npm juga lulus; audit tidak menemukan vulnerability. Pengujian tetap terbatas pada Windows.
 
 ### Fase 5 — Health dan diagnostics
 

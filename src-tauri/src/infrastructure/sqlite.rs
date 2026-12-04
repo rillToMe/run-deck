@@ -40,7 +40,7 @@ impl SqliteProjectRepository {
     }
 
     #[cfg(test)]
-    async fn from_pool(pool: SqlitePool) -> anyhow::Result<Self> {
+    pub(crate) async fn from_pool(pool: SqlitePool) -> anyhow::Result<Self> {
         MIGRATOR
             .run(&pool)
             .await

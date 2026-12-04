@@ -1,0 +1,135 @@
+.preview-page {
+  max-width: 68rem;
+  margin-inline: auto;
+  padding: var(--space-8) var(--space-6);
+}
+
+.preview-header {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: var(--space-6);
+}
+
+.preview-header h1 {
+  font-size: var(--text-title);
+  font-weight: 600;
+  letter-spacing: -0.025em;
+}
+
+.preview-header p,
+.preview-section > p {
+  max-width: 65ch;
+  margin-top: var(--space-1);
+  color: var(--text-secondary);
+}
+
+.preview-theme {
+  width: 9rem;
+  flex: none;
+}
+
+.preview-palette {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(6.5rem, 1fr));
+  gap: var(--space-3);
+  padding-block: var(--space-6);
+}
+
+.preview-swatch {
+  display: grid;
+  align-content: start;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.preview-swatch > span {
+  height: var(--space-8);
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-sm);
+}
+
+.preview-swatch code {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+.preview-section {
+  padding-bottom: var(--space-6);
+}
+
+.preview-section + .preview-section {
+  padding-top: var(--space-6);
+  border-top: 1px solid var(--border);
+}
+
+.preview-section h2 {
+  font-size: var(--text-lg);
+  font-weight: 600;
+}
+
+.preview-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-4);
+}
+
+.preview-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: var(--space-5) var(--space-6);
+  margin-top: var(--space-4);
+}
+
+.preview-form-wide {
+  grid-column: 1 / -1;
+}
+
+.preview-form .preview-actions {
+  margin-top: 0;
+}
+
+.preview-message-list {
+  display: grid;
+  gap: var(--space-3);
+  margin-top: var(--space-4);
+}
+
+.preview-notice {
+  margin-bottom: var(--space-4);
+}
+
+.preview-footer {
+  display: flex;
+  align-items: start;
+  gap: var(--space-2);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.preview-footer svg {
+  width: var(--icon-size);
+  height: var(--icon-size);
+  flex: none;
+}
+
+@media (max-width: 40rem) {
+  .preview-page {
+    padding: var(--space-5) var(--space-4);
+  }
+
+  .preview-header {
+    flex-wrap: wrap;
+    gap: var(--space-4);
+  }
+
+  .preview-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

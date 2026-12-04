@@ -3,8 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 export type AdapterKind = "native_process" | "ssh_tunnel" | "http_tunnel";
 
 export type EnvironmentValue =
-  | { type: "literal"; value: string }
-  | { type: "secret_ref"; value: string };
+  { type: "literal"; value: string } | { type: "secret_ref"; value: string };
 
 export interface ProjectDraft {
   id: string;
@@ -59,6 +58,15 @@ interface IpcErrorPayload {
   message: string;
 }
 
+interface ProjectCommands {
+  validate_project: { args: { project: ProjectDraft }; result: ProjectSummary };
+  create_project: { args: { project: ProjectDraft }; result: ProjectSummary };
+  update_project: { args: { project: ProjectDraft }; result: ProjectSummary };
+  list_projects: { args: undefined; result: ProjectSummary[] };
+  select_project: { args: { id: string }; result: ProjectConfiguration };
+  remove_project: { args: { id: string }; result: void };
+}
+
 function isIpcErrorPayload(error: unknown): error is IpcErrorPayload {
   return (
     typeof error === "object" &&
@@ -77,13 +85,18 @@ export async function greet(name: string): Promise<string> {
   return invoke<string>("greet", { name });
 }
 
-export async function validateProject(project: ProjectDraft): Promise<ProjectSummary> {
+export async function validateProject(
+  project: ProjectDraft,
+): Promise<ProjectSummary> {
   return invokeProject("validate_project", { project });
 }
 
-async function invokeProject<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+async function invokeProject<Command extends keyof ProjectCommands>(
+  command: Command,
+  args: ProjectCommands[Command]["args"],
+): Promise<ProjectCommands[Command]["result"]> {
   try {
-    return await invoke<T>(command, args);
+    return await invoke<ProjectCommands[Command]["result"]>(command, args);
   } catch (error: unknown) {
     if (isIpcErrorPayload(error)) {
       throw new ProjectIpcError(error.code, error.message);
@@ -101,7 +114,7 @@ export function updateProject(project: ProjectDraft): Promise<ProjectSummary> {
 }
 
 export function listProjects(): Promise<ProjectSummary[]> {
-  return invokeProject("list_projects");
+  return invokeProject("list_projects", undefined);
 }
 
 export function selectProject(id: string): Promise<ProjectConfiguration> {
