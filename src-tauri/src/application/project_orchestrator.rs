@@ -6,7 +6,15 @@ use std::{
 };
 
 use thiserror::Error;
-use tokio::{sync::Mutex, task::JoinSet};
+use tokio::{
+    sync::{Mutex, Notify},
+    task::{JoinHandle, JoinSet},
+};
+
+mod supervision;
+
+use supervision::{RecoveryControl, Supervisor};
+pub use supervision::{RecoveryStatus, RestartPolicy, ServiceStopFailure};
 
 use super::{CancellationToken, LifecycleError, ProcessOutputSink, ServiceLifecycle};
 use crate::domain::{
@@ -23,6 +31,7 @@ pub enum DependencyReadiness {
 pub struct StartOptions {
     max_parallelism: NonZeroUsize,
     startup_timeout: Duration,
+    shutdown_timeout: Duration,
     dependency_readiness: DependencyReadiness,
 }
 
@@ -44,8 +53,17 @@ impl StartOptions {
         Ok(Self {
             max_parallelism,
             startup_timeout,
+            shutdown_timeout: startup_timeout,
             dependency_readiness,
         })
+    }
+
+    pub fn with_shutdown_timeout(mut self, timeout: Duration) -> Result<Self, OrchestrationError> {
+        if timeout.is_zero() || std::time::Instant::now().checked_add(timeout).is_none() {
+            return Err(OrchestrationError::InvalidShutdownTimeout);
+        }
+        self.shutdown_timeout = timeout;
+        Ok(self)
     }
 }
 
@@ -82,6 +100,12 @@ pub enum ServiceStartFailure {
         service_id: ServiceId,
         state: ProcessState,
     },
+    #[error("Could not stop dependent service {service_id:?}: {source}")]
+    DependencyCleanup {
+        service_id: ServiceId,
+        #[source]
+        source: LifecycleError,
+    },
     #[error("Service startup task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
 }
@@ -94,6 +118,12 @@ pub enum OrchestrationError {
     InvalidParallelism,
     #[error("Startup timeout must be positive and representable")]
     InvalidStartupTimeout,
+    #[error("Shutdown timeout must be positive and representable")]
+    InvalidShutdownTimeout,
+    #[error("Project supervision has stopped")]
+    SupervisionStopped,
+    #[error("Project supervision task failed: {0}")]
+    SupervisionTaskFailed(#[source] tokio::task::JoinError),
     #[error("Service was not found: {0:?}")]
     ServiceNotFound(ServiceId),
     #[error("Service is disabled: {0:?}")]
@@ -116,11 +146,21 @@ pub enum OrchestrationError {
         cancelled: bool,
         failures: Vec<ServiceStartFailure>,
     },
+    #[error(
+        "Project {project_id:?} restart did not complete (cancelled: {cancelled}): {failures:?}"
+    )]
+    RestartFailed {
+        project_id: ProjectId,
+        stopped: Vec<ServiceId>,
+        cancelled: bool,
+        failures: Vec<ServiceStopFailure>,
+    },
 }
 
 struct ManagedService<A: ServiceAdapter> {
     enabled: bool,
     lifecycle: Arc<ServiceLifecycle<A>>,
+    recovery: Mutex<RecoveryControl>,
 }
 
 struct PlannedService<A: ServiceAdapter> {
@@ -131,9 +171,12 @@ struct PlannedService<A: ServiceAdapter> {
 
 pub struct ProjectOrchestrator<A: ServiceAdapter> {
     project_id: ProjectId,
-    graph: DependencyGraph,
-    services: HashMap<ServiceId, ManagedService<A>>,
-    operation: Mutex<()>,
+    graph: Arc<DependencyGraph>,
+    services: Arc<HashMap<ServiceId, ManagedService<A>>>,
+    operation: Arc<Mutex<()>>,
+    notifications: Arc<Notify>,
+    supervisor: Mutex<Option<JoinHandle<()>>>,
+    shutdown: CancellationToken,
 }
 
 impl<A: ServiceAdapter + 'static> ProjectOrchestrator<A> {
@@ -144,6 +187,7 @@ impl<A: ServiceAdapter + 'static> ProjectOrchestrator<A> {
     ) -> Result<Self, OrchestrationError> {
         project.validate()?;
         let graph = DependencyGraph::new(project.services())?;
+        let notifications = Arc::new(Notify::new());
         let mut services = HashMap::with_capacity(project.services().len());
         for service in project.services() {
             let adapter = adapter_for(service);
@@ -159,20 +203,25 @@ impl<A: ServiceAdapter + 'static> ProjectOrchestrator<A> {
                 service.id().clone(),
                 ManagedService {
                     enabled: service.enabled(),
-                    lifecycle: Arc::new(ServiceLifecycle::with_output_sink(
+                    lifecycle: Arc::new(ServiceLifecycle::with_notifications(
                         project.id().clone(),
                         service.clone(),
                         adapter,
                         output_sink.clone(),
+                        notifications.clone(),
                     )),
+                    recovery: Mutex::new(RecoveryControl::default()),
                 },
             );
         }
         Ok(Self {
             project_id: project.id().clone(),
-            graph,
-            services,
-            operation: Mutex::new(()),
+            graph: Arc::new(graph),
+            services: Arc::new(services),
+            operation: Arc::new(Mutex::new(())),
+            notifications,
+            supervisor: Mutex::new(None),
+            shutdown: CancellationToken::new(),
         })
     }
 
@@ -180,6 +229,64 @@ impl<A: ServiceAdapter + 'static> ProjectOrchestrator<A> {
         self.services
             .get(service_id)
             .map(|service| service.lifecycle.as_ref())
+    }
+
+    pub async fn set_restart_policy(
+        &self,
+        service_id: &ServiceId,
+        policy: RestartPolicy,
+    ) -> Result<(), OrchestrationError> {
+        let service = self
+            .services
+            .get(service_id)
+            .ok_or_else(|| OrchestrationError::ServiceNotFound(service_id.clone()))?;
+        service.recovery.lock().await.status.policy = policy;
+        self.notifications.notify_one();
+        Ok(())
+    }
+
+    pub async fn recovery_status(
+        &self,
+        service_id: &ServiceId,
+    ) -> Result<RecoveryStatus, OrchestrationError> {
+        let service = self
+            .services
+            .get(service_id)
+            .ok_or_else(|| OrchestrationError::ServiceNotFound(service_id.clone()))?;
+        Ok(service.recovery.lock().await.status.clone())
+    }
+
+    pub async fn shutdown_supervision(&self) -> Result<(), OrchestrationError> {
+        self.shutdown.cancel();
+        let task = self.supervisor.lock().await.take();
+        if let Some(task) = task {
+            task.await
+                .map_err(OrchestrationError::SupervisionTaskFailed)?;
+        }
+        Ok(())
+    }
+
+    async fn ensure_supervision(&self) -> Result<(), OrchestrationError> {
+        if self.shutdown.is_cancelled() {
+            return Err(OrchestrationError::SupervisionStopped);
+        }
+        let mut task = self.supervisor.lock().await;
+        if self.shutdown.is_cancelled() {
+            return Err(OrchestrationError::SupervisionStopped);
+        }
+        if task.as_ref().is_some_and(|task| task.is_finished()) {
+            self.shutdown.cancel();
+            if let Some(task) = task.take() {
+                task.await
+                    .map_err(OrchestrationError::SupervisionTaskFailed)?;
+            }
+            return Err(OrchestrationError::SupervisionStopped);
+        }
+        if task.is_none() {
+            let supervisor = Supervisor::new(self);
+            *task = Some(tokio::spawn(supervisor.run()));
+        }
+        Ok(())
     }
 
     pub async fn run_all(
@@ -208,11 +315,147 @@ impl<A: ServiceAdapter + 'static> ProjectOrchestrator<A> {
         cancellation: &CancellationToken,
     ) -> Result<StartReport, OrchestrationError> {
         let plan = self.plan(selected)?;
+        if cancellation.is_cancelled() {
+            return Err(OrchestrationError::Cancelled);
+        }
+        self.ensure_supervision().await?;
         let _operation = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(OrchestrationError::Cancelled),
+            _ = self.shutdown.cancelled() => return Err(OrchestrationError::SupervisionStopped),
             operation = self.operation.lock() => operation,
         };
+        let failures = self
+            .propagate_recorded_failures(&plan, options.shutdown_timeout)
+            .await;
+        if !failures.is_empty() {
+            return Err(OrchestrationError::StartupFailed {
+                project_id: self.project_id.clone(),
+                started: Vec::new(),
+                not_started: plan.iter().map(|service| service.id.clone()).collect(),
+                cancelled: cancellation.is_cancelled(),
+                failures: failures
+                    .into_iter()
+                    .map(|failure| ServiceStartFailure::DependencyCleanup {
+                        service_id: failure.service_id,
+                        source: failure.source,
+                    })
+                    .collect(),
+            });
+        }
+        self.prepare_manual_start(&plan, options).await;
+        self.start_plan(plan, options, cancellation).await
+    }
+
+    pub async fn restart_selected(
+        &self,
+        selected: &[ServiceId],
+        options: StartOptions,
+        cancellation: &CancellationToken,
+    ) -> Result<StartReport, OrchestrationError> {
+        let plan = self.plan(selected)?;
+        if cancellation.is_cancelled() {
+            return Err(OrchestrationError::Cancelled);
+        }
+        self.ensure_supervision().await?;
+        let _operation = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(OrchestrationError::Cancelled),
+            _ = self.shutdown.cancelled() => return Err(OrchestrationError::SupervisionStopped),
+            operation = self.operation.lock() => operation,
+        };
+        let failures = self
+            .propagate_recorded_failures(&plan, options.shutdown_timeout)
+            .await;
+        if !failures.is_empty() {
+            return Err(OrchestrationError::RestartFailed {
+                project_id: self.project_id.clone(),
+                stopped: Vec::new(),
+                cancelled: cancellation.is_cancelled(),
+                failures,
+            });
+        }
+        self.prepare_manual_start(&plan, options).await;
+        let selected: HashSet<_> = selected.iter().collect();
+        let supervisor = Supervisor::new(self);
+        let mut stopped = Vec::new();
+        let mut failures = Vec::new();
+        for service_id in self.graph.topological_order().iter().rev() {
+            if !selected.contains(service_id) {
+                continue;
+            }
+            if cancellation.is_cancelled() {
+                break;
+            }
+            failures.extend(
+                supervisor
+                    .propagate(service_id, options.shutdown_timeout)
+                    .await,
+            );
+            if !failures.is_empty() {
+                break;
+            }
+            let Some(service) = self.services.get(service_id) else {
+                return Err(OrchestrationError::ServiceNotFound(service_id.clone()));
+            };
+            match service.lifecycle.stop(options.shutdown_timeout).await {
+                Ok(()) => stopped.push(service_id.clone()),
+                Err(source) => {
+                    service.recovery.lock().await.status.last_error = Some(source.clone());
+                    failures.push(ServiceStopFailure {
+                        service_id: service_id.clone(),
+                        source,
+                    });
+                }
+            }
+        }
+        if !failures.is_empty() || cancellation.is_cancelled() {
+            return Err(OrchestrationError::RestartFailed {
+                project_id: self.project_id.clone(),
+                stopped,
+                cancelled: cancellation.is_cancelled(),
+                failures,
+            });
+        }
+        self.prepare_manual_start(&plan, options).await;
+        self.start_plan(plan, options, cancellation).await
+    }
+
+    async fn propagate_recorded_failures(
+        &self,
+        plan: &[PlannedService<A>],
+        timeout: Duration,
+    ) -> Vec<ServiceStopFailure> {
+        let supervisor = Supervisor::new(self);
+        let mut failures = Vec::new();
+        for service in plan {
+            if service.lifecycle.terminal_event().await.is_some() {
+                failures.extend(supervisor.propagate(&service.id, timeout).await);
+            }
+        }
+        failures
+    }
+
+    async fn prepare_manual_start(&self, plan: &[PlannedService<A>], options: StartOptions) {
+        for service in plan {
+            if let Some(managed) = self.services.get(&service.id) {
+                let mut recovery = managed.recovery.lock().await;
+                recovery.manual_revision = recovery.manual_revision.wrapping_add(1);
+                recovery.options = Some(options);
+                recovery.status.restart_attempts = 0;
+                recovery.status.blocked_by = None;
+                recovery.status.last_error = None;
+                recovery.status.propagation_errors.clear();
+            }
+        }
+    }
+
+    async fn start_plan(
+        &self,
+        plan: Vec<PlannedService<A>>,
+        options: StartOptions,
+        cancellation: &CancellationToken,
+    ) -> Result<StartReport, OrchestrationError> {
         let mut remaining: Vec<_> = plan
             .iter()
             .map(|service| service.dependencies.len())
@@ -231,6 +474,7 @@ impl<A: ServiceAdapter + 'static> ProjectOrchestrator<A> {
         let mut tasks = JoinSet::new();
         let mut results = vec![None; plan.len()];
         let mut failures = Vec::new();
+        let mut failed_roots = Vec::new();
 
         loop {
             while failures.is_empty()
@@ -272,11 +516,51 @@ impl<A: ServiceAdapter + 'static> ProjectOrchestrator<A> {
                         }
                     }
                 }
-                Ok((_, Err(error))) => failures.push(error),
+                Ok((index, Err(error))) => {
+                    if let ServiceStartFailure::DependencyNotRunning { dependency_id, .. } = &error
+                    {
+                        if let Some(service) = self.services.get(&plan[index].id) {
+                            service.recovery.lock().await.status.blocked_by =
+                                Some(dependency_id.clone());
+                        }
+                        if let Err(source) = plan[index]
+                            .lifecycle
+                            .dependency_failed(dependency_id, options.shutdown_timeout)
+                            .await
+                        {
+                            failures.push(ServiceStartFailure::DependencyCleanup {
+                                service_id: plan[index].id.clone(),
+                                source,
+                            });
+                        }
+                    }
+                    if !matches!(
+                        error,
+                        ServiceStartFailure::Lifecycle {
+                            source: LifecycleError::Cancelled,
+                            ..
+                        }
+                    ) {
+                        failed_roots.push(index);
+                    }
+                    failures.push(error);
+                }
                 Err(error) => failures.push(ServiceStartFailure::Task(error)),
             }
         }
 
+        let supervisor = Supervisor::new(self);
+        for index in failed_roots {
+            for failure in supervisor
+                .propagate(&plan[index].id, options.shutdown_timeout)
+                .await
+            {
+                failures.push(ServiceStartFailure::DependencyCleanup {
+                    service_id: failure.service_id,
+                    source: failure.source,
+                });
+            }
+        }
         let not_started: Vec<_> = plan
             .iter()
             .zip(&results)
@@ -350,6 +634,15 @@ impl<A: ServiceAdapter + 'static> ProjectOrchestrator<A> {
     }
 }
 
+impl<A: ServiceAdapter> Drop for ProjectOrchestrator<A> {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        if let Some(task) = self.supervisor.get_mut().take() {
+            task.abort();
+        }
+    }
+}
+
 async fn start_service<A: ServiceAdapter>(
     service_id: ServiceId,
     lifecycle: Arc<ServiceLifecycle<A>>,
@@ -383,6 +676,15 @@ async fn start_service<A: ServiceAdapter>(
             .await
             .ok_or(LifecycleError::ProcessIdentityUnavailable)
     } else {
+        if lifecycle.state().await == ProcessState::Failed {
+            lifecycle
+                .stop(options.shutdown_timeout)
+                .await
+                .map_err(|source| ServiceStartFailure::Lifecycle {
+                    service_id: service_id.clone(),
+                    source,
+                })?;
+        }
         lifecycle.start(options.startup_timeout, cancellation).await
     }
     .map_err(|source| ServiceStartFailure::Lifecycle {

@@ -259,13 +259,23 @@ Checklist ini melacak pekerjaan yang perlu dibuat. Tandai selesai setelah implem
 
 - [x] Buat dependency graph dan validasi cycle. (Baru diuji di Windows; Linux/macOS belum diuji.)
 - [x] Buat start selected/Run All dengan urutan dependensi dan batas parallelism. (Baru diuji di Windows; Linux/macOS belum diuji.)
-- [ ] Buat failure propagation dan policy restart yang disepakati.
+- [x] Buat failure propagation dan policy restart yang disepakati. (Baru diuji di Windows; Linux/macOS belum diuji.)
 - [ ] Buat Stop All dengan graceful shutdown dan urutan dependensi yang aman.
 - [ ] Lindungi transisi lifecycle dari start/stop/restart bersamaan.
 
 Catatan startup: application core menyediakan `ProjectOrchestrator::start_selected` dan `run_all`. Selected services menyertakan dependency transitif tanpa duplikasi; Run All melewati service nonaktif. Selected service atau dependency yang nonaktif ditolak sebelum startup. Caller menyimpan satu orchestrator per project dan menetapkan batas parallelism, timeout per service, serta kebijakan eksplisit `DependencyReadiness::ProcessRunning` melalui `StartOptions`. Kebijakan ini memeriksa state proses tanpa menyatakan service Ready; readiness TCP/HTTP tetap pada Fase 5. Integrasi kontrol IPC/UI mengikuti Fase 4.
 
-Jika startup gagal, scheduler menghentikan antrean baru dan menunggu operasi yang sudah berjalan. Error menyertakan hasil startup parsial dan service yang belum dimulai. Proses yang berhasil dimulai tetap dikelola tanpa rollback atau restart otomatis. Pembatalan menggunakan `CancellationToken` agar operasi aktif dapat menyelesaikan penanganan cancellation.
+Jika startup gagal, scheduler menghentikan antrean baru dan menunggu operasi yang sudah berjalan. Error menyertakan hasil startup parsial dan service yang belum dimulai. Proses yang berhasil dimulai tetap dikelola; hanya dependent yang kehilangan dependency yang dihentikan sesuai policy berikut. Pembatalan menggunakan `CancellationToken` agar operasi aktif dapat menyelesaikan penanganan cancellation.
+
+Policy failure propagation dan restart yang disepakati:
+
+- Dependency yang gagal atau keluar membuat dependent transitif yang telah diminta melalui orchestrator dihentikan dalam urutan topologi terbalik. Core menandainya `Failed` dengan penyebab `DependencyFailed`; service independen yang sedang berjalan tetap berjalan.
+- Default setiap service adalah `RestartPolicy::Manual`. `set_restart_policy` mengaktifkan `OnFailure` secara eksplisit per service, maksimal tiga percobaan restart dengan jeda satu detik. Startup error dan exit gagal dapat memicu retry; exit normal, stop manual, dan cancellation tidak memicu restart otomatis.
+- Batas percobaan tidak direset ketika proses sempat `Running` atau policy diganti. Start/restart manual mereset anggaran service dalam rencana start beserta dependency yang diperlukan. Dependent yang dihentikan tetap menunggu start manual meskipun dependency sudah pulih.
+- `restart_selected` menghentikan dependent terlebih dahulu, lalu mengganti proses yang dipilih. Dependency sehat digunakan kembali. Cleanup runtime lama harus berhasil sebelum proses pengganti dibuat; cleanup gagal menghabiskan percobaan retry tanpa membuat proses baru.
+- Shutdown timeout secara default mengikuti startup timeout pada `StartOptions`; caller dapat menetapkannya terpisah melalui `with_shutdown_timeout`. Penyelesaian output capture lama termasuk dalam deadline startup, dengan task tetap dimiliki lifecycle saat timeout atau cancellation.
+- `recovery_status` menyediakan jumlah percobaan, dependency yang memblokir, error recovery terakhir, dan seluruh error penghentian dependent. Policy ini merupakan pengaturan sesi application core; schema konfigurasi tersimpan belum berubah.
+- Pengawas dimiliki orchestrator dan berhenti melalui `shutdown_supervision` atau saat orchestrator dilepas. `shutdown_supervision` menunggu task pengawas selesai; operasi Stop All tetap menjadi pekerjaan berikutnya.
 
 ### Fase 4 — Antarmuka utama
 

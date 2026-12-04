@@ -1085,6 +1085,13 @@ mod tests {
                     _ => {}
                 }
             }
+            if let Ok(delay) = std::env::var("DEVDECK_PROCESS_TEST_FAIL_AFTER_MS") {
+                let delay = delay
+                    .parse()
+                    .expect("test failure delay should be milliseconds");
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                std::process::exit(17);
+            }
             if std::env::var_os("DEVDECK_PROCESS_TEST_HOLD").is_some() {
                 let hold_duration = std::env::var("DEVDECK_PROCESS_TEST_HOLD_MS")
                     .ok()

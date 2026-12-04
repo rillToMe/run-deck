@@ -16,6 +16,8 @@ use crate::{
     infrastructure::{NativeProcessAdapter, ProcessLogStore, ProcessLogStoreConfig},
 };
 
+mod recovery;
+
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn id(value: &str) -> ServiceId {
@@ -81,6 +83,8 @@ struct TestControl {
     exits: HashMap<String, watch::Sender<Option<ProcessExit>>>,
     events: mpsc::UnboundedSender<String>,
     failing: HashSet<String>,
+    stop_failures: HashMap<String, AtomicUsize>,
+    stops: Mutex<Vec<String>>,
     active: AtomicUsize,
     peak: AtomicUsize,
     next_identity: AtomicU64,
@@ -158,8 +162,9 @@ impl ServiceAdapter for TestAdapter {
             .control
             .exits
             .get(service_id.as_str())
-            .expect("service exit channel should exist")
-            .subscribe();
+            .expect("service exit channel should exist");
+        exit.send_replace(None);
+        let exit = exit.subscribe();
         Ok(TestRuntime {
             service_id,
             identity: self.control.next_identity.fetch_add(1, Ordering::SeqCst),
@@ -176,13 +181,35 @@ impl ServiceAdapter for TestAdapter {
 
     async fn stop(&self, runtime: &TestRuntime, _timeout: Duration) -> Result<(), AdapterError> {
         self.control
+            .stops
+            .lock()
+            .await
+            .push(runtime.service_id.as_str().to_owned());
+        if self.control.stop_failures[runtime.service_id.as_str()]
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                remaining.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(AdapterError::new(
+                runtime.service_id.clone(),
+                AdapterOperation::Stop,
+                AdapterErrorKind::Io,
+                "Test cleanup failed",
+                true,
+            ));
+        }
+        let exit = self
+            .control
             .exits
             .get(runtime.service_id.as_str())
-            .expect("service exit channel should exist")
-            .send_replace(Some(ProcessExit {
+            .expect("service exit channel should exist");
+        if exit.borrow().is_none() {
+            exit.send_replace(Some(ProcessExit {
                 code: Some(0),
                 success: true,
             }));
+        }
         Ok(())
     }
 }
@@ -239,6 +266,11 @@ fn setup(
             .collect(),
         events,
         failing: failing.iter().map(|id| (*id).to_owned()).collect(),
+        stop_failures: services
+            .iter()
+            .map(|service| (service.id().as_str().to_owned(), AtomicUsize::new(0)))
+            .collect(),
+        stops: Mutex::new(Vec::new()),
         active: AtomicUsize::new(0),
         peak: AtomicUsize::new(0),
         next_identity: AtomicU64::new(1),
@@ -584,7 +616,25 @@ async fn does_not_start_dependent_when_dependency_exits_while_queued() {
     assert!(events.try_recv().is_err());
     assert_eq!(
         orchestrator.lifecycle(&id("api")).unwrap().state().await,
-        ProcessState::Stopped
+        ProcessState::Failed
+    );
+    assert_eq!(
+        orchestrator
+            .recovery_status(&id("api"))
+            .await
+            .unwrap()
+            .blocked_by,
+        Some(id("database"))
+    );
+    assert_eq!(
+        orchestrator
+            .lifecycle(&id("api"))
+            .unwrap()
+            .last_error()
+            .await
+            .unwrap()
+            .kind,
+        AdapterErrorKind::DependencyFailed
     );
 }
 
@@ -614,7 +664,25 @@ async fn startup_timeout_prevents_dependent_startup() {
     assert!(events.try_recv().is_err());
     assert_eq!(
         orchestrator.lifecycle(&id("api")).unwrap().state().await,
-        ProcessState::Stopped
+        ProcessState::Failed
+    );
+    assert_eq!(
+        orchestrator
+            .recovery_status(&id("api"))
+            .await
+            .unwrap()
+            .blocked_by,
+        Some(id("database"))
+    );
+    assert_eq!(
+        orchestrator
+            .lifecycle(&id("api"))
+            .unwrap()
+            .last_error()
+            .await
+            .unwrap()
+            .kind,
+        AdapterErrorKind::DependencyFailed
     );
 }
 

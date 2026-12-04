@@ -10,7 +10,7 @@ use std::{
 
 use thiserror::Error;
 use tokio::{
-    sync::{Mutex, mpsc, watch},
+    sync::{Mutex, Notify, mpsc, watch},
     task::JoinHandle,
     time::Instant,
 };
@@ -69,7 +69,7 @@ impl Default for CancellationToken {
     }
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum LifecycleError {
     #[error("Cannot transition service from {from:?} to {to:?}")]
     InvalidTransition {
@@ -86,21 +86,56 @@ pub enum LifecycleError {
     Cancelled,
     #[error("Service process monitor failed")]
     MonitorFailed,
+    #[error("Output capture task failed: {message}")]
+    OutputCaptureFailed { message: String },
     #[error(transparent)]
     Adapter(#[from] AdapterError),
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum LifecycleEventKind {
+    StartupFailed,
+    Exited { success: bool },
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct LifecycleEvent {
+    pub sequence: u64,
+    pub generation: u64,
+    pub stop_revision: u64,
+    pub kind: LifecycleEventKind,
+    pub error: Option<AdapterError>,
 }
 
 struct LifecycleStatus<R> {
     state: ProcessState,
     generation: u64,
+    stop_revision: u64,
     identity: Option<ProcessIdentity>,
     runtime: Option<Arc<R>>,
     monitor: Option<JoinHandle<()>>,
     last_exit: Option<ProcessExit>,
     last_error: Option<AdapterError>,
+    event: Option<LifecycleEvent>,
+    notifications: Arc<Notify>,
 }
 
 impl<R> LifecycleStatus<R> {
+    fn publish(&mut self, kind: LifecycleEventKind) {
+        let sequence = self
+            .event
+            .as_ref()
+            .map_or(1, |event| event.sequence.wrapping_add(1));
+        self.event = Some(LifecycleEvent {
+            sequence,
+            generation: self.generation,
+            stop_revision: self.stop_revision,
+            kind,
+            error: self.last_error.clone(),
+        });
+        self.notifications.notify_one();
+    }
+
     fn transition(&mut self, next: ProcessState) -> Result<(), LifecycleError> {
         if !self.state.can_transition_to(next) {
             return Err(LifecycleError::InvalidTransition {
@@ -130,7 +165,7 @@ pub struct ServiceLifecycle<A: ServiceAdapter> {
 
 impl<A: ServiceAdapter> ServiceLifecycle<A> {
     pub fn new(service: Service, adapter: A) -> Self {
-        Self::with_output_sink_inner(service, adapter, None, None)
+        Self::with_output_sink_inner(service, adapter, None, None, Arc::new(Notify::new()))
     }
 
     pub fn with_output_sink(
@@ -139,7 +174,29 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
         adapter: A,
         output_sink: Arc<dyn ProcessOutputSink>,
     ) -> Self {
-        Self::with_output_sink_inner(service, adapter, Some(project_id), Some(output_sink))
+        Self::with_notifications(
+            project_id,
+            service,
+            adapter,
+            output_sink,
+            Arc::new(Notify::new()),
+        )
+    }
+
+    pub(super) fn with_notifications(
+        project_id: ProjectId,
+        service: Service,
+        adapter: A,
+        output_sink: Arc<dyn ProcessOutputSink>,
+        notifications: Arc<Notify>,
+    ) -> Self {
+        Self::with_output_sink_inner(
+            service,
+            adapter,
+            Some(project_id),
+            Some(output_sink),
+            notifications,
+        )
     }
 
     fn with_output_sink_inner(
@@ -147,6 +204,7 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
         adapter: A,
         project_id: Option<ProjectId>,
         output_sink: Option<Arc<dyn ProcessOutputSink>>,
+        notifications: Arc<Notify>,
     ) -> Self {
         let (_, output_receiver) = mpsc::channel(1);
         Self {
@@ -158,11 +216,14 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
             status: Arc::new(Mutex::new(LifecycleStatus {
                 state: ProcessState::Stopped,
                 generation: 0,
+                stop_revision: 0,
                 identity: None,
                 runtime: None,
                 monitor: None,
                 last_exit: None,
                 last_error: None,
+                event: None,
+                notifications,
             })),
             monitor_shutdown: CancellationToken::new(),
             output_shutdown: CancellationToken::new(),
@@ -178,12 +239,34 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
         timeout: Duration,
         cancellation: &CancellationToken,
     ) -> Result<ProcessIdentity, LifecycleError> {
+        self.start_inner(timeout, cancellation, None).await
+    }
+
+    pub(super) async fn start_after_failure(
+        &self,
+        timeout: Duration,
+        cancellation: &CancellationToken,
+        stop_revision: u64,
+    ) -> Result<ProcessIdentity, LifecycleError> {
+        self.start_inner(timeout, cancellation, Some(stop_revision))
+            .await
+    }
+
+    async fn start_inner(
+        &self,
+        timeout: Duration,
+        cancellation: &CancellationToken,
+        expected_stop_revision: Option<u64>,
+    ) -> Result<ProcessIdentity, LifecycleError> {
         let _operation = self.operation.lock().await;
         if cancellation.is_cancelled() {
             return Err(LifecycleError::Cancelled);
         }
         {
             let status = self.status.lock().await;
+            if expected_stop_revision.is_some_and(|revision| revision != status.stop_revision) {
+                return Err(LifecycleError::Cancelled);
+            }
             if status.state == ProcessState::Failed && status.runtime.is_some() {
                 return Err(LifecycleError::ProcessStillManaged);
             }
@@ -194,7 +277,6 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
                 });
             }
         }
-        self.finish_output_capture().await;
         let deadline = Instant::now() + timeout;
 
         let (generation, previous_monitor) = {
@@ -210,6 +292,17 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
         if let Err(error) = abort_monitor(previous_monitor).await {
             self.fail_start(generation, &error).await?;
             return Err(error);
+        }
+        match self.finish_output_capture(deadline, cancellation).await {
+            Ok(()) => {}
+            Err(LifecycleError::Cancelled) => {
+                self.finish_cancelled_start(generation).await?;
+                return Err(LifecycleError::Cancelled);
+            }
+            Err(error) => {
+                self.fail_start(generation, &error).await?;
+                return Err(error);
+            }
         }
         while self.output_receiver.lock().await.try_recv().is_ok() {}
         *self.output_error.lock().await = None;
@@ -284,6 +377,7 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
                         false,
                     )
                 }));
+                status.publish(LifecycleEventKind::StartupFailed);
             }
             return Err(cleanup_error
                 .map(LifecycleError::Adapter)
@@ -349,6 +443,23 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
 
     pub async fn stop(&self, timeout: Duration) -> Result<(), LifecycleError> {
         let _operation = self.operation.lock().await;
+        {
+            let mut status = self.status.lock().await;
+            status.stop_revision = status.stop_revision.wrapping_add(1);
+            status.notifications.notify_one();
+        }
+        self.stop_inner(timeout).await
+    }
+
+    pub(super) async fn cleanup_for_restart(
+        &self,
+        timeout: Duration,
+    ) -> Result<(), LifecycleError> {
+        let _operation = self.operation.lock().await;
+        self.stop_inner(timeout).await
+    }
+
+    async fn stop_inner(&self, timeout: Duration) -> Result<(), LifecycleError> {
         let (runtime, monitor) = {
             let mut status = self.status.lock().await;
             match status.state {
@@ -389,6 +500,7 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
         }
 
         let Some(runtime) = runtime else {
+            self.status.lock().await.notifications.notify_one();
             return Ok(());
         };
         let deadline = Instant::now() + timeout;
@@ -440,7 +552,46 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
         status.transition(ProcessState::Stopped)?;
         status.last_exit = Some(exit);
         status.last_error = None;
+        status.notifications.notify_one();
         Ok(())
+    }
+
+    pub(super) async fn dependency_failed(
+        &self,
+        dependency_id: &ServiceId,
+        timeout: Duration,
+    ) -> Result<(), LifecycleError> {
+        let _operation = self.operation.lock().await;
+        let result = self.stop_inner(timeout).await;
+        let mut status = self.status.lock().await;
+        if status.state != ProcessState::Failed {
+            status.transition(ProcessState::Failed)?;
+        }
+        if result.is_ok() {
+            status.last_error = Some(AdapterError::new(
+                self.service.id().clone(),
+                AdapterOperation::Start,
+                AdapterErrorKind::DependencyFailed,
+                format!("Dependency {} is unavailable", dependency_id.as_str()),
+                false,
+            ));
+        }
+        status.notifications.notify_one();
+        result
+    }
+
+    pub(super) async fn terminal_event(&self) -> Option<LifecycleEvent> {
+        let status = self.status.lock().await;
+        status
+            .event
+            .as_ref()
+            .filter(|event| event.generation == status.generation)
+            .cloned()
+    }
+
+    pub(super) async fn restart_stamp(&self) -> (u64, u64) {
+        let status = self.status.lock().await;
+        (status.generation, status.stop_revision)
     }
 
     pub async fn state(&self) -> ProcessState {
@@ -535,10 +686,14 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
                             false,
                         ));
                     }
+                    status.publish(LifecycleEventKind::Exited {
+                        success: exit.success,
+                    });
                 }
                 Err(error) => {
                     record_monitor_transition(&mut status, ProcessState::Failed, &service_id);
                     status.last_error = Some(error);
+                    status.publish(LifecycleEventKind::Exited { success: false });
                 }
             }
         })
@@ -566,6 +721,7 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
                 _ => AdapterOperation::Start,
             };
             status.last_error = error.adapter_error(self.service.id(), operation);
+            status.publish(LifecycleEventKind::StartupFailed);
         }
         Ok(())
     }
@@ -575,15 +731,32 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
         if status.state == ProcessState::Stopping {
             status.transition(ProcessState::Failed)?;
             status.last_error = Some(error);
+            status.notifications.notify_one();
         }
         Ok(())
     }
 
-    async fn finish_output_capture(&self) {
-        let output_task = self.output_task.lock().await.take();
-        if let Some(output_task) = output_task {
-            let _ = output_task.await;
+    async fn finish_output_capture(
+        &self,
+        deadline: Instant,
+        cancellation: &CancellationToken,
+    ) -> Result<(), LifecycleError> {
+        let mut output_task = self.output_task.lock().await;
+        if let Some(task) = output_task.as_mut() {
+            let result = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(LifecycleError::Cancelled),
+                result = tokio::time::timeout_at(deadline, task) => match result {
+                    Ok(result) => result,
+                    Err(_) => return Err(LifecycleError::Timeout { phase: "output capture" }),
+                },
+            };
+            *output_task = None;
+            result.map_err(|error| LifecycleError::OutputCaptureFailed {
+                message: error.to_string(),
+            })?;
         }
+        Ok(())
     }
 }
 
@@ -612,7 +785,9 @@ impl LifecycleError {
                 format!("Service operation timed out during {phase}"),
                 true,
             )),
-            Self::ProcessIdentityUnavailable | Self::MonitorFailed => Some(AdapterError::new(
+            Self::ProcessIdentityUnavailable
+            | Self::MonitorFailed
+            | Self::OutputCaptureFailed { .. } => Some(AdapterError::new(
                 service_id.clone(),
                 operation,
                 AdapterErrorKind::Other,
@@ -906,6 +1081,58 @@ mod tests {
             lifecycle.last_exit().await.map(|exit| exit.success),
             Some(false)
         );
+    }
+
+    #[tokio::test]
+    async fn output_capture_timeout_keeps_task_owned_until_lifecycle_drop() {
+        let lifecycle = ServiceLifecycle::new(helper_service(BTreeMap::new()), PendingAdapter);
+        let task = tokio::spawn(std::future::pending::<()>());
+        let task_state = task.abort_handle();
+        *lifecycle.output_task.lock().await = Some(task);
+        assert_eq!(
+            lifecycle
+                .start(Duration::from_millis(10), &CancellationToken::new())
+                .await,
+            Err(LifecycleError::Timeout {
+                phase: "output capture"
+            })
+        );
+        assert_eq!(lifecycle.state().await, ProcessState::Failed);
+        assert!(lifecycle.output_task.lock().await.is_some());
+        assert!(!task_state.is_finished());
+        drop(lifecycle);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !task_state.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("capture task must terminate with lifecycle");
+    }
+
+    #[tokio::test]
+    async fn queued_manual_stop_cancels_automatic_start_before_adapter_runs() {
+        let lifecycle = ServiceLifecycle::new(helper_service(BTreeMap::new()), PendingAdapter);
+        let cancellation = CancellationToken::new();
+        let operation = lifecycle.operation.lock().await;
+        let mut stop = Box::pin(lifecycle.stop(Duration::from_secs(1)));
+        std::future::poll_fn(|context| {
+            assert!(stop.as_mut().poll(context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let mut restart =
+            Box::pin(lifecycle.start_after_failure(Duration::from_secs(1), &cancellation, 0));
+        std::future::poll_fn(|context| {
+            assert!(restart.as_mut().poll(context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(operation);
+        let (stopped, restarted) = tokio::join!(stop, restart);
+        assert_eq!(stopped, Ok(()));
+        assert_eq!(restarted, Err(LifecycleError::Cancelled));
+        assert_eq!(lifecycle.state().await, ProcessState::Stopped);
     }
 
     #[tokio::test]
