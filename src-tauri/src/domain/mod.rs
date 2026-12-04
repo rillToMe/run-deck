@@ -1,5 +1,6 @@
 mod adapter;
 mod configuration;
+mod dependency_graph;
 mod error;
 mod model;
 
@@ -8,6 +9,7 @@ pub use adapter::{
     ProcessExit, ProcessIdentity, ProcessOutput, RuntimeInfo, ServiceAdapter, ServiceEndpoint,
 };
 pub use configuration::{CURRENT_SCHEMA_VERSION, ConfigurationError, ProjectConfiguration};
+pub use dependency_graph::DependencyGraph;
 pub use error::DomainError;
 pub use model::{
     AdapterKind, CommandSpec, EnvironmentValue, ProcessState, Project, ProjectId, SecretReference,

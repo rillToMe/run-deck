@@ -253,15 +253,19 @@ Checklist ini melacak pekerjaan yang perlu dibuat. Tandai selesai setelah implem
 - [x] Buat lifecycle layanan individual, process identity, timeout, cancellation, dan exit handling.
 - [x] Buat stdout/stderr streaming dengan bounded channel dan buffer.
 - [x] Buat log persistence, redaction, rotation, retention, dan metadata.
-- [x] Buat process tree cleanup yang sesuai OS dan hanya menargetkan proses terkelola.
+- [x] Buat process tree cleanup yang sesuai OS dan hanya menargetkan proses terkelola. (Baru diuji di Windows; Linux/macOS belum diuji.)
 
 ### Fase 3 — Orchestration
 
-- [ ] Buat dependency graph dan validasi cycle.
-- [ ] Buat start selected/Run All dengan urutan dependensi dan batas parallelism.
+- [x] Buat dependency graph dan validasi cycle. (Baru diuji di Windows; Linux/macOS belum diuji.)
+- [x] Buat start selected/Run All dengan urutan dependensi dan batas parallelism. (Baru diuji di Windows; Linux/macOS belum diuji.)
 - [ ] Buat failure propagation dan policy restart yang disepakati.
 - [ ] Buat Stop All dengan graceful shutdown dan urutan dependensi yang aman.
 - [ ] Lindungi transisi lifecycle dari start/stop/restart bersamaan.
+
+Catatan startup: application core menyediakan `ProjectOrchestrator::start_selected` dan `run_all`. Selected services menyertakan dependency transitif tanpa duplikasi; Run All melewati service nonaktif. Selected service atau dependency yang nonaktif ditolak sebelum startup. Caller menyimpan satu orchestrator per project dan menetapkan batas parallelism, timeout per service, serta kebijakan eksplisit `DependencyReadiness::ProcessRunning` melalui `StartOptions`. Kebijakan ini memeriksa state proses tanpa menyatakan service Ready; readiness TCP/HTTP tetap pada Fase 5. Integrasi kontrol IPC/UI mengikuti Fase 4.
+
+Jika startup gagal, scheduler menghentikan antrean baru dan menunggu operasi yang sudah berjalan. Error menyertakan hasil startup parsial dan service yang belum dimulai. Proses yang berhasil dimulai tetap dikelola tanpa rollback atau restart otomatis. Pembatalan menggunakan `CancellationToken` agar operasi aktif dapat menyelesaikan penanganan cancellation.
 
 ### Fase 4 — Antarmuka utama
 

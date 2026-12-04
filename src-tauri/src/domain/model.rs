@@ -1,11 +1,11 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
 
-use super::DomainError;
+use super::{DependencyGraph, DomainError};
 
 macro_rules! identifier_type {
     ($type_name:ident, $label:literal) => {
@@ -315,36 +315,7 @@ impl Project {
             return Err(DomainError::EmptyProjectRoot);
         }
 
-        let mut services = HashMap::with_capacity(self.services.len());
-        for service in &self.services {
-            service.validate()?;
-            if services.insert(service.id().clone(), service).is_some() {
-                return Err(DomainError::DuplicateServiceId(
-                    service.id().as_str().to_owned(),
-                ));
-            }
-        }
-
-        for service in &self.services {
-            for dependency in service.dependencies() {
-                if !services.contains_key(dependency) {
-                    return Err(DomainError::UnknownDependency {
-                        service_id: service.id().as_str().to_owned(),
-                        dependency_id: dependency.as_str().to_owned(),
-                    });
-                }
-            }
-        }
-
-        let mut visited = HashSet::with_capacity(self.services.len());
-        let mut active = HashSet::new();
-        for service in &self.services {
-            if has_dependency_cycle(service.id(), &services, &mut visited, &mut active) {
-                return Err(DomainError::DependencyCycle);
-            }
-        }
-
-        Ok(())
+        DependencyGraph::new(&self.services).map(|_| ())
     }
 
     pub fn id(&self) -> &ProjectId {
@@ -381,28 +352,6 @@ impl From<Project> for ProjectData {
             services: value.services,
         }
     }
-}
-
-fn has_dependency_cycle(
-    service_id: &ServiceId,
-    services: &HashMap<ServiceId, &Service>,
-    visited: &mut HashSet<ServiceId>,
-    active: &mut HashSet<ServiceId>,
-) -> bool {
-    if active.contains(service_id) {
-        return true;
-    }
-    if !visited.insert(service_id.clone()) {
-        return false;
-    }
-
-    active.insert(service_id.clone());
-    let has_cycle = services[service_id]
-        .dependencies()
-        .iter()
-        .any(|dependency| has_dependency_cycle(dependency, services, visited, active));
-    active.remove(service_id);
-    has_cycle
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

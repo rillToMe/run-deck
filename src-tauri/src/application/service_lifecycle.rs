@@ -50,7 +50,7 @@ impl CancellationToken {
         *self.sender.borrow()
     }
 
-    async fn cancelled(&self) {
+    pub(super) async fn cancelled(&self) {
         let mut receiver = self.sender.subscribe();
         loop {
             if *receiver.borrow() {

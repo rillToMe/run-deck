@@ -1,7 +1,12 @@
+mod project_orchestrator;
 mod project_repository;
 mod projects;
 mod service_lifecycle;
 
+pub use project_orchestrator::{
+    DependencyReadiness, OrchestrationError, ProjectOrchestrator, ServiceStart,
+    ServiceStartFailure, StartOptions, StartReport,
+};
 pub use project_repository::ProjectRepository;
 pub use projects::{
     ApplicationError, ProjectDraft, ProjectSummary, create_project, list_projects, remove_project,
