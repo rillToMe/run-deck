@@ -13,7 +13,7 @@ fn exit(control: &TestControl, service: &str, success: bool) {
     }));
 }
 
-async fn wait_for_state<A: ServiceAdapter + 'static>(
+pub(super) async fn wait_for_state<A: ServiceAdapter + 'static>(
     orchestrator: &ProjectOrchestrator<A>,
     service: &str,
     expected: ProcessState,

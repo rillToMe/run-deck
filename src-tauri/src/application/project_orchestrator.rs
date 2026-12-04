@@ -688,28 +688,17 @@ async fn start_service<A: ServiceAdapter>(
             DependencyReadiness::ProcessRunning => {}
         }
     }
-    let already_running = lifecycle.state().await == ProcessState::Running;
-    let identity = if already_running {
-        lifecycle
-            .process_identity()
-            .await
-            .ok_or(LifecycleError::ProcessIdentityUnavailable)
-    } else {
-        if lifecycle.state().await == ProcessState::Failed {
-            lifecycle
-                .stop(options.shutdown_timeout)
-                .await
-                .map_err(|source| ServiceStartFailure::Lifecycle {
-                    service_id: service_id.clone(),
-                    source,
-                })?;
-        }
-        lifecycle.start(options.startup_timeout, cancellation).await
-    }
-    .map_err(|source| ServiceStartFailure::Lifecycle {
-        service_id: service_id.clone(),
-        source,
-    })?;
+    let (identity, already_running) = lifecycle
+        .start_or_reuse(
+            options.startup_timeout,
+            options.shutdown_timeout,
+            cancellation,
+        )
+        .await
+        .map_err(|source| ServiceStartFailure::Lifecycle {
+            service_id: service_id.clone(),
+            source,
+        })?;
     let state = lifecycle.state().await;
     if state != ProcessState::Running {
         return Err(ServiceStartFailure::ExitedDuringStartup { service_id, state });

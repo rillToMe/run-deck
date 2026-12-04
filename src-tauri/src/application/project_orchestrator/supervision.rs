@@ -296,13 +296,21 @@ impl<A: ServiceAdapter + 'static> Supervisor<A> {
                 }
             }
         }
-        if let Err(error) = service
+        let result = service
             .lifecycle
-            .cleanup_for_restart(options.shutdown_timeout)
-            .await
+            .restart_after_failure(
+                options.startup_timeout,
+                options.shutdown_timeout,
+                &self.shutdown,
+                (restart.generation, restart.stop_revision),
+            )
+            .await;
+        if let Err(error) = &result
+            && *error != LifecycleError::Cancelled
+            && service.lifecycle.restart_stamp().await
+                == (restart.generation, restart.stop_revision)
         {
-            let mut recovery = service.recovery.lock().await;
-            recovery.status.last_error = Some(error);
+            let recovery = service.recovery.lock().await;
             if recovery.status.restart_attempts < MAX_RESTART_ATTEMPTS {
                 pending.insert(
                     service_id.clone(),
@@ -312,16 +320,7 @@ impl<A: ServiceAdapter + 'static> Supervisor<A> {
                     },
                 );
             }
-            return;
         }
-        let result = service
-            .lifecycle
-            .start_after_failure(
-                options.startup_timeout,
-                &self.shutdown,
-                restart.stop_revision,
-            )
-            .await;
         service.recovery.lock().await.status.last_error = result.err();
     }
 }

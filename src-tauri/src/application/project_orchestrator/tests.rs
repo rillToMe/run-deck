@@ -16,6 +16,7 @@ use crate::{
     infrastructure::{NativeProcessAdapter, ProcessLogStore, ProcessLogStoreConfig},
 };
 
+mod concurrency;
 mod recovery;
 mod shutdown;
 

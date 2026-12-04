@@ -261,7 +261,7 @@ Checklist ini melacak pekerjaan yang perlu dibuat. Tandai selesai setelah implem
 - [x] Buat start selected/Run All dengan urutan dependensi dan batas parallelism. (Baru diuji di Windows; Linux/macOS belum diuji.)
 - [x] Buat failure propagation dan policy restart yang disepakati. (Baru diuji di Windows; Linux/macOS belum diuji.)
 - [x] Buat Stop All dengan graceful shutdown dan urutan dependensi yang aman. (Baru diuji di Windows; Linux/macOS belum diuji.)
-- [ ] Lindungi transisi lifecycle dari start/stop/restart bersamaan.
+- [x] Lindungi transisi lifecycle dari start/stop/restart bersamaan. (Baru diuji di Windows; Linux/macOS belum diuji.)
 
 Catatan startup: application core menyediakan `ProjectOrchestrator::start_selected` dan `run_all`. Selected services menyertakan dependency transitif tanpa duplikasi; Run All melewati service nonaktif. Selected service atau dependency yang nonaktif ditolak sebelum startup. Caller menyimpan satu orchestrator per project dan menetapkan batas parallelism, timeout per service, serta kebijakan eksplisit `DependencyReadiness::ProcessRunning` melalui `StartOptions`. Kebijakan ini memeriksa state proses tanpa menyatakan service Ready; readiness TCP/HTTP tetap pada Fase 5. Integrasi kontrol IPC/UI mengikuti Fase 4.
 
@@ -283,6 +283,14 @@ Catatan Stop All: application core menyediakan `ProjectOrchestrator::stop_all` d
 - Cancellation sebelum memperoleh lock tidak mengubah service. Cancellation setelah operasi dimulai menyelesaikan stop yang sedang berjalan sebelum menghentikan antrean berikutnya dan mengembalikan laporan parsial. Pemanggilan ulang mencoba service yang tersisa tanpa menghentikan ulang service yang sudah berhenti.
 - Stop All membatalkan retry otomatis tertunda dan menahan restart untuk seluruh service sampai start/restart manual berikutnya pada service terkait. Policy serta anggaran restart tetap tersimpan. Setelah shutdown parsial, exit normal atau crash pada dependency yang masih aktif tetap menghentikan dependent aktifnya; service yang sudah berhenti tetap `Stopped`.
 - Pengujian Windows mencakup urutan dependency bersama, idempotency, kegagalan parsial dan retry, timeout, cancellation, penahanan restart, serta proses native dengan descendant dan proses lain yang tetap berjalan. Pada Windows, proses cooperative boleh memakai force fallback jika sinyal console tidak tersedia. Linux/macOS belum diuji; pencatatan force termination pada execution history mengikuti Fase 5.
+
+Catatan konkurensi lifecycle:
+
+- Operasi project dan recovery memakai lock project yang sama. Permintaan yang bertumpang tindih berjalan sesuai urutan memperoleh lock; operasi yang sedang berjalan menyelesaikan penanganan cancellation sebelum melepas lock.
+- Lifecycle memeriksa state, memakai ulang proses yang sudah berjalan, membersihkan runtime gagal, dan memulai pengganti di dalam lock per service. Recovery memeriksa generation serta stop revision setelah memperoleh lock dan memegang lock sepanjang cleanup sampai startup, sehingga retry lama tidak mengganti generasi baru.
+- Start yang dibatalkan saat antre segera mengembalikan `Cancelled`. Timeout lifecycle juga membatasi waktu menunggu lock; timeout nol atau tidak terwakili ditolak sebelum state berubah. Timeout antrean tidak mengubah state atau stop revision milik operasi aktif.
+- Future start/stop yang terputus menandai operasi belum selesai sebagai `Failed` dengan error yang dapat dicoba ulang. Runtime yang sudah dibuat tetap dimiliki lifecycle untuk cleanup berikutnya. Status memakai mutex sinkron untuk perubahan singkat, termasuk pemulihan saat future dilepas; mutex status tidak ditahan melewati `.await`.
+- Tes regresi mencakup enam urutan start/stop/restart yang bertumpang tindih, reuse saat start langsung bertabrakan dengan orchestrator, cancellation, timeout antrean, cleanup gagal, abort Run All, retry generasi lama, serta abort dan penggantian proses native. Tes dengan runtime multithread juga dijalankan di Windows; Linux/macOS belum diuji.
 
 ### Fase 4 — Antarmuka utama
 
