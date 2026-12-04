@@ -11,8 +11,10 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
+mod shutdown;
 mod supervision;
 
+pub use shutdown::{ServiceStopBlocked, StopReport};
 use supervision::{RecoveryControl, Supervisor};
 pub use supervision::{RecoveryStatus, RestartPolicy, ServiceStopFailure};
 
@@ -134,7 +136,7 @@ pub enum OrchestrationError {
         configured: AdapterKind,
         actual: AdapterKind,
     },
-    #[error("Project startup was cancelled")]
+    #[error("Project operation was cancelled")]
     Cancelled,
     #[error(
         "Project {project_id:?} startup did not complete (cancelled: {cancelled}): {failures:?}"
@@ -154,6 +156,11 @@ pub enum OrchestrationError {
         stopped: Vec<ServiceId>,
         cancelled: bool,
         failures: Vec<ServiceStopFailure>,
+    },
+    #[error("Project {project_id:?} shutdown did not complete: {report:?}")]
+    StopFailed {
+        project_id: ProjectId,
+        report: Box<StopReport>,
     },
 }
 
@@ -429,7 +436,18 @@ impl<A: ServiceAdapter + 'static> ProjectOrchestrator<A> {
         let supervisor = Supervisor::new(self);
         let mut failures = Vec::new();
         for service in plan {
-            if service.lifecycle.terminal_event().await.is_some() {
+            let stop_requested = match self.services.get(&service.id) {
+                Some(managed) => managed.recovery.lock().await.stop_requested,
+                None => continue,
+            };
+            let Some(event) = service.lifecycle.terminal_event().await else {
+                continue;
+            };
+            let (_, stop_revision) = service.lifecycle.restart_stamp().await;
+            if !(stop_requested
+                && service.lifecycle.state().await == ProcessState::Stopped
+                && stop_revision != event.stop_revision)
+            {
                 failures.extend(supervisor.propagate(&service.id, timeout).await);
             }
         }
@@ -442,6 +460,7 @@ impl<A: ServiceAdapter + 'static> ProjectOrchestrator<A> {
                 let mut recovery = managed.recovery.lock().await;
                 recovery.manual_revision = recovery.manual_revision.wrapping_add(1);
                 recovery.options = Some(options);
+                recovery.stop_requested = false;
                 recovery.status.restart_attempts = 0;
                 recovery.status.blocked_by = None;
                 recovery.status.last_error = None;

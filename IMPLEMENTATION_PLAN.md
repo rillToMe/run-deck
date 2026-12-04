@@ -260,7 +260,7 @@ Checklist ini melacak pekerjaan yang perlu dibuat. Tandai selesai setelah implem
 - [x] Buat dependency graph dan validasi cycle. (Baru diuji di Windows; Linux/macOS belum diuji.)
 - [x] Buat start selected/Run All dengan urutan dependensi dan batas parallelism. (Baru diuji di Windows; Linux/macOS belum diuji.)
 - [x] Buat failure propagation dan policy restart yang disepakati. (Baru diuji di Windows; Linux/macOS belum diuji.)
-- [ ] Buat Stop All dengan graceful shutdown dan urutan dependensi yang aman.
+- [x] Buat Stop All dengan graceful shutdown dan urutan dependensi yang aman. (Baru diuji di Windows; Linux/macOS belum diuji.)
 - [ ] Lindungi transisi lifecycle dari start/stop/restart bersamaan.
 
 Catatan startup: application core menyediakan `ProjectOrchestrator::start_selected` dan `run_all`. Selected services menyertakan dependency transitif tanpa duplikasi; Run All melewati service nonaktif. Selected service atau dependency yang nonaktif ditolak sebelum startup. Caller menyimpan satu orchestrator per project dan menetapkan batas parallelism, timeout per service, serta kebijakan eksplisit `DependencyReadiness::ProcessRunning` melalui `StartOptions`. Kebijakan ini memeriksa state proses tanpa menyatakan service Ready; readiness TCP/HTTP tetap pada Fase 5. Integrasi kontrol IPC/UI mengikuti Fase 4.
@@ -275,7 +275,14 @@ Policy failure propagation dan restart yang disepakati:
 - `restart_selected` menghentikan dependent terlebih dahulu, lalu mengganti proses yang dipilih. Dependency sehat digunakan kembali. Cleanup runtime lama harus berhasil sebelum proses pengganti dibuat; cleanup gagal menghabiskan percobaan retry tanpa membuat proses baru.
 - Shutdown timeout secara default mengikuti startup timeout pada `StartOptions`; caller dapat menetapkannya terpisah melalui `with_shutdown_timeout`. Penyelesaian output capture lama termasuk dalam deadline startup, dengan task tetap dimiliki lifecycle saat timeout atau cancellation.
 - `recovery_status` menyediakan jumlah percobaan, dependency yang memblokir, error recovery terakhir, dan seluruh error penghentian dependent. Policy ini merupakan pengaturan sesi application core; schema konfigurasi tersimpan belum berubah.
-- Pengawas dimiliki orchestrator dan berhenti melalui `shutdown_supervision` atau saat orchestrator dilepas. `shutdown_supervision` menunggu task pengawas selesai; operasi Stop All tetap menjadi pekerjaan berikutnya.
+- Pengawas dimiliki orchestrator dan berhenti melalui `shutdown_supervision` atau saat orchestrator dilepas. `shutdown_supervision` menunggu task pengawas selesai; `stop_all` tetap dapat dipanggil setelah pengawas berhenti.
+
+Catatan Stop All: application core menyediakan `ProjectOrchestrator::stop_all` dengan timeout positif per service dan `CancellationToken`. Operasi menunggu lock project, lalu menghentikan service dalam urutan topologi terbalik melalui lifecycle dan adapter yang sudah ada. Lifecycle mengonfirmasi exit sebelum melanjutkan ke dependency; native adapter mencoba graceful shutdown sebelum force fallback sesuai OS. Service nonaktif yang sudah berjalan dan masih dikelola orchestrator juga dihentikan.
+
+- Jika penghentian dependent gagal atau timeout, dependency transitifnya dipertahankan. Cabang independen tetap diproses. `StopReport` mencatat service yang dihentikan, sudah berhenti, masih tersisa, gagal, atau tertahan beserta dependent penyebabnya; error parsial mempertahankan seluruh penyebab kegagalan.
+- Cancellation sebelum memperoleh lock tidak mengubah service. Cancellation setelah operasi dimulai menyelesaikan stop yang sedang berjalan sebelum menghentikan antrean berikutnya dan mengembalikan laporan parsial. Pemanggilan ulang mencoba service yang tersisa tanpa menghentikan ulang service yang sudah berhenti.
+- Stop All membatalkan retry otomatis tertunda dan menahan restart untuk seluruh service sampai start/restart manual berikutnya pada service terkait. Policy serta anggaran restart tetap tersimpan. Setelah shutdown parsial, exit normal atau crash pada dependency yang masih aktif tetap menghentikan dependent aktifnya; service yang sudah berhenti tetap `Stopped`.
+- Pengujian Windows mencakup urutan dependency bersama, idempotency, kegagalan parsial dan retry, timeout, cancellation, penahanan restart, serta proses native dengan descendant dan proses lain yang tetap berjalan. Pada Windows, proses cooperative boleh memakai force fallback jika sinyal console tidak tersedia. Linux/macOS belum diuji; pencatatan force termination pada execution history mengikuti Fase 5.
 
 ### Fase 4 — Antarmuka utama
 

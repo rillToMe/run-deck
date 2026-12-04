@@ -17,6 +17,7 @@ use crate::{
 };
 
 mod recovery;
+mod shutdown;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -84,6 +85,7 @@ struct TestControl {
     events: mpsc::UnboundedSender<String>,
     failing: HashSet<String>,
     stop_failures: HashMap<String, AtomicUsize>,
+    stop_delays_ms: HashMap<String, AtomicU64>,
     stops: Mutex<Vec<String>>,
     active: AtomicUsize,
     peak: AtomicUsize,
@@ -185,6 +187,10 @@ impl ServiceAdapter for TestAdapter {
             .lock()
             .await
             .push(runtime.service_id.as_str().to_owned());
+        let delay = self.control.stop_delays_ms[runtime.service_id.as_str()].load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
         if self.control.stop_failures[runtime.service_id.as_str()]
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                 remaining.checked_sub(1)
@@ -269,6 +275,10 @@ fn setup(
         stop_failures: services
             .iter()
             .map(|service| (service.id().as_str().to_owned(), AtomicUsize::new(0)))
+            .collect(),
+        stop_delays_ms: services
+            .iter()
+            .map(|service| (service.id().as_str().to_owned(), AtomicU64::new(0)))
             .collect(),
         stops: Mutex::new(Vec::new()),
         active: AtomicUsize::new(0),

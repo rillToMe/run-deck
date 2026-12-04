@@ -5,7 +5,8 @@ mod service_lifecycle;
 
 pub use project_orchestrator::{
     DependencyReadiness, OrchestrationError, ProjectOrchestrator, RecoveryStatus, RestartPolicy,
-    ServiceStart, ServiceStartFailure, ServiceStopFailure, StartOptions, StartReport,
+    ServiceStart, ServiceStartFailure, ServiceStopBlocked, ServiceStopFailure, StartOptions,
+    StartReport, StopReport,
 };
 pub use project_repository::ProjectRepository;
 pub use projects::{

@@ -1049,7 +1049,11 @@ mod tests {
                 ])
                 .env("DEVDECK_PROCESS_TEST_CHILD", "1")
                 .env("DEVDECK_PROCESS_TEST_HOLD", "1")
-                .env("DEVDECK_PROCESS_TEST_HOLD_MS", "5000")
+                .env(
+                    "DEVDECK_PROCESS_TEST_HOLD_MS",
+                    std::env::var("DEVDECK_PROCESS_TEST_DESCENDANT_HOLD_MS")
+                        .unwrap_or_else(|_| "5000".to_owned()),
+                )
                 .env("DEVDECK_PROCESS_TEST_DESCENDANT", "1")
                 .spawn()
                 .expect("managed descendant should spawn");
@@ -1084,6 +1088,36 @@ mod tests {
                     }
                     _ => {}
                 }
+            }
+            if let Ok(mode) = std::env::var("DEVDECK_PROCESS_TEST_SHUTDOWN") {
+                use std::io::Write;
+
+                #[cfg(windows)]
+                let mut stop_signal = tokio::signal::windows::ctrl_break()
+                    .expect("test process should register CTRL_BREAK handler");
+                #[cfg(unix)]
+                let mut stop_signal =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                        .expect("test process should register SIGTERM handler");
+
+                println!("shutdown-ready");
+                std::io::stdout()
+                    .flush()
+                    .expect("shutdown marker should flush");
+                if mode == "ignore" {
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                } else {
+                    assert_eq!(mode, "graceful");
+                    tokio::time::timeout(Duration::from_secs(20), stop_signal.recv())
+                        .await
+                        .expect("managed process should receive shutdown")
+                        .expect("shutdown signal stream should remain open");
+                    println!("graceful-stop");
+                    std::io::stdout()
+                        .flush()
+                        .expect("graceful stop marker should flush");
+                }
+                return;
             }
             if let Ok(delay) = std::env::var("DEVDECK_PROCESS_TEST_FAIL_AFTER_MS") {
                 let delay = delay

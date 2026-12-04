@@ -38,6 +38,7 @@ pub(super) struct RecoveryControl {
     pub status: RecoveryStatus,
     pub options: Option<StartOptions>,
     pub manual_revision: u64,
+    pub stop_requested: bool,
 }
 
 struct PendingRestart {
@@ -103,18 +104,24 @@ impl<A: ServiceAdapter + 'static> Supervisor<A> {
                     LifecycleEventKind::StartupFailed => true,
                     LifecycleEventKind::Exited { success } => !success,
                 };
-                let (options, revision, blocked) = {
+                let (options, revision, blocked, stop_requested) = {
                     let recovery = service.recovery.lock().await;
                     (
                         recovery.options,
                         recovery.manual_revision,
                         recovery.status.blocked_by.is_some(),
+                        recovery.stop_requested,
                     )
                 };
                 let Some(options) = options else {
                     continue;
                 };
-                if blocked {
+                let (_, stop_revision) = service.lifecycle.restart_stamp().await;
+                if blocked
+                    || (stop_requested
+                        && service.lifecycle.state().await == ProcessState::Stopped
+                        && stop_revision != event.stop_revision)
+                {
                     continue;
                 }
                 let failures = self.propagate(service_id, options.shutdown_timeout).await;
@@ -123,6 +130,7 @@ impl<A: ServiceAdapter + 'static> Supervisor<A> {
                 recovery.status.propagation_errors = failures;
                 recovery.status.last_error = event.error.map(LifecycleError::Adapter);
                 if restartable
+                    && !stop_requested
                     && stop_revision == event.stop_revision
                     && recovery.status.policy == RestartPolicy::OnFailure
                     && recovery.status.restart_attempts < MAX_RESTART_ATTEMPTS
@@ -186,7 +194,8 @@ impl<A: ServiceAdapter + 'static> Supervisor<A> {
             let last_error = service.lifecycle.last_error().await;
             let dependency = {
                 let mut recovery = service.recovery.lock().await;
-                if !service.enabled
+                if (recovery.stop_requested && state == ProcessState::Stopped)
+                    || !service.enabled
                     || (recovery.options.is_none() && state == ProcessState::Stopped)
                 {
                     continue;
@@ -244,6 +253,7 @@ impl<A: ServiceAdapter + 'static> Supervisor<A> {
             if recovery.manual_revision != restart.manual_revision
                 || recovery.status.policy != RestartPolicy::OnFailure
                 || recovery.status.blocked_by.is_some()
+                || recovery.stop_requested
                 || recovery.status.restart_attempts >= MAX_RESTART_ATTEMPTS
             {
                 return;
