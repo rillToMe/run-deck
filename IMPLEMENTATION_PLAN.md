@@ -253,7 +253,7 @@ Checklist ini melacak pekerjaan yang perlu dibuat. Tandai selesai setelah implem
 - [x] Buat lifecycle layanan individual, process identity, timeout, cancellation, dan exit handling.
 - [x] Buat stdout/stderr streaming dengan bounded channel dan buffer.
 - [x] Buat log persistence, redaction, rotation, retention, dan metadata.
-- [ ] Buat process tree cleanup yang sesuai OS dan hanya menargetkan proses terkelola.
+- [x] Buat process tree cleanup yang sesuai OS dan hanya menargetkan proses terkelola.
 
 ### Fase 3 — Orchestration
 

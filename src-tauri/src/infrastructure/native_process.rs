@@ -17,6 +17,7 @@ use tokio::{
     task::JoinHandle,
 };
 
+use super::process_tree::{ManagedProcessTree, configure_command};
 use crate::domain::{
     AdapterError, AdapterErrorKind, AdapterKind, AdapterOperation, AdapterRuntime, HealthStatus,
     OutputStream, ProcessExit, ProcessIdentity, ProcessOutput, RuntimeInfo, Service,
@@ -30,6 +31,8 @@ const OUTPUT_READ_BUFFER_SIZE: usize = 4096;
 pub struct NativeProcessAdapter;
 
 pub struct NativeProcessRuntime {
+    // Drop process-tree guard before Child so its PID still anchors the POSIX group.
+    process_tree: ManagedProcessTree,
     child: tokio::sync::Mutex<Child>,
     info: Mutex<RuntimeInfo>,
     output: tokio::sync::Mutex<mpsc::Receiver<ProcessOutput>>,
@@ -74,6 +77,18 @@ impl AdapterRuntime for NativeProcessRuntime {
                 false,
             )
         })?;
+        self.process_tree
+            .cleanup_after_exit()
+            .await
+            .map_err(|error| {
+                AdapterError::new(
+                    self.service_id.clone(),
+                    AdapterOperation::Wait,
+                    process_io_error_kind(&error),
+                    format!("Failed cleaning up managed process tree: {error}"),
+                    false,
+                )
+            })?;
         let readers = std::mem::take(&mut *self.output_readers.lock().await);
         let mut read_error = None;
         for reader in readers {
@@ -131,6 +146,7 @@ impl ServiceAdapter for NativeProcessAdapter {
             command.current_dir(working_directory);
         }
         command.envs(validated.environment);
+        configure_command(&mut command);
 
         Ok(PreparedProcess {
             command,
@@ -150,6 +166,34 @@ impl ServiceAdapter for NativeProcessAdapter {
             )
         })?;
         let process_id = child.id();
+        let process_tree = match ManagedProcessTree::attach(&mut child) {
+            Ok(process_tree) => process_tree,
+            Err(error) => {
+                let kill_error = child.start_kill().err();
+                let cleanup_error = match tokio::time::timeout(Duration::from_secs(1), child.wait())
+                    .await
+                {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(cleanup_error)) => Some(cleanup_error.to_string()),
+                    Err(_) => Some("Timed out reaping process after tree setup failed".to_owned()),
+                };
+                let cleanup_context = cleanup_error.map_or_else(String::new, |cleanup_error| {
+                    format!("; cleanup failed: {cleanup_error}")
+                });
+                let kill_context = kill_error.map_or_else(String::new, |kill_error| {
+                    format!("; initial process kill failed: {kill_error}")
+                });
+                return Err(AdapterError::new(
+                    service_id,
+                    AdapterOperation::Start,
+                    process_io_error_kind(&error),
+                    format!(
+                        "Failed to establish managed process tree: {error}{kill_context}{cleanup_context}"
+                    ),
+                    false,
+                ));
+            }
+        };
         let process_identity = ProcessIdentity {
             instance_id: NEXT_PROCESS_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             process_id,
@@ -196,6 +240,7 @@ impl ServiceAdapter for NativeProcessAdapter {
 
         Ok(NativeProcessRuntime {
             child: tokio::sync::Mutex::new(child),
+            process_tree,
             info: Mutex::new(RuntimeInfo {
                 process_id,
                 process_identity: Some(process_identity),
@@ -220,60 +265,21 @@ impl ServiceAdapter for NativeProcessAdapter {
     async fn stop(&self, runtime: &Self::Runtime, timeout: Duration) -> Result<(), AdapterError> {
         let service_id = runtime.service_id.clone();
         let mut child = runtime.child.lock().await;
-        if let Some(status) = child.try_wait().map_err(|error| {
-            AdapterError::new(
-                service_id.clone(),
-                AdapterOperation::Stop,
-                process_io_error_kind(&error),
-                format!("Failed to inspect native process before stopping: {error}"),
-                false,
-            )
-        })? {
-            set_exit_code(&runtime.info, status.code());
-            return Ok(());
-        }
-
-        if let Err(error) = child.start_kill() {
-            if let Some(status) = child.try_wait().map_err(|wait_error| {
-                AdapterError::new(
-                    service_id.clone(),
-                    AdapterOperation::Stop,
-                    process_io_error_kind(&wait_error),
-                    format!("Failed to inspect native process after stop error: {wait_error}"),
-                    false,
-                )
-            })? {
-                set_exit_code(&runtime.info, status.code());
-                return Ok(());
-            }
-
-            return Err(AdapterError::new(
-                service_id,
-                AdapterOperation::Stop,
-                process_io_error_kind(&error),
-                format!("Failed to stop native process: {error}"),
-                false,
-            ));
-        }
-
-        let status = tokio::time::timeout(timeout, child.wait())
+        let status = runtime
+            .process_tree
+            .terminate(&mut child, timeout)
             .await
-            .map_err(|_| {
-                AdapterError::new(
-                    service_id.clone(),
-                    AdapterOperation::Stop,
-                    AdapterErrorKind::Timeout,
-                    "Timed out waiting for native process to stop",
-                    true,
-                )
-            })?
             .map_err(|error| {
                 AdapterError::new(
                     service_id.clone(),
                     AdapterOperation::Stop,
-                    process_io_error_kind(&error),
-                    format!("Failed waiting for native process to stop: {error}"),
-                    false,
+                    if error.kind() == io::ErrorKind::TimedOut {
+                        AdapterErrorKind::Timeout
+                    } else {
+                        process_io_error_kind(&error)
+                    },
+                    format!("Failed to stop managed process tree: {error}"),
+                    error.kind() == io::ErrorKind::TimedOut,
                 )
             })?;
         set_exit_code(&runtime.info, status.code());
@@ -788,6 +794,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stops_managed_descendants_without_stopping_unrelated_processes() {
+        let executable = std::env::current_exe().expect("test executable should be available");
+        let helper_arguments = vec![
+            "--exact".to_owned(),
+            "infrastructure::native_process::tests::child_process_helper".to_owned(),
+            "--ignored".to_owned(),
+            "--nocapture".to_owned(),
+        ];
+        let managed_service = configured_service(
+            executable.clone(),
+            helper_arguments.clone(),
+            None,
+            BTreeMap::from([
+                (
+                    "DEVDECK_PROCESS_TEST_CHILD".to_owned(),
+                    EnvironmentValue::Literal("1".to_owned()),
+                ),
+                (
+                    "DEVDECK_PROCESS_TEST_HOLD".to_owned(),
+                    EnvironmentValue::Literal("1".to_owned()),
+                ),
+                (
+                    "DEVDECK_PROCESS_TEST_SPAWN_DESCENDANT".to_owned(),
+                    EnvironmentValue::Literal("1".to_owned()),
+                ),
+            ]),
+        );
+        let unrelated_service = configured_service(
+            executable,
+            helper_arguments,
+            None,
+            BTreeMap::from([
+                (
+                    "DEVDECK_PROCESS_TEST_CHILD".to_owned(),
+                    EnvironmentValue::Literal("1".to_owned()),
+                ),
+                (
+                    "DEVDECK_PROCESS_TEST_HOLD".to_owned(),
+                    EnvironmentValue::Literal("1".to_owned()),
+                ),
+            ]),
+        );
+        let adapter = NativeProcessAdapter;
+        let managed = adapter
+            .start(
+                adapter
+                    .prepare(&managed_service)
+                    .await
+                    .expect("managed process should prepare"),
+            )
+            .await
+            .expect("managed process should start");
+        let unrelated = adapter
+            .start(
+                adapter
+                    .prepare(&unrelated_service)
+                    .await
+                    .expect("unrelated process should prepare"),
+            )
+            .await
+            .expect("unrelated process should start");
+        let mut output = Vec::new();
+        let descendant_started = tokio::time::timeout(Duration::from_secs(5), async {
+            while !String::from_utf8_lossy(&output).contains("managed-descendant-ready:") {
+                let next = managed
+                    .next_output()
+                    .await
+                    .expect("managed helper should report descendant startup");
+                output.extend(next.bytes);
+            }
+        })
+        .await;
+        if descendant_started.is_err() {
+            let _ = adapter.stop(&managed, Duration::from_secs(3)).await;
+            let _ = adapter.stop(&unrelated, Duration::from_secs(3)).await;
+        }
+        descendant_started.expect("managed descendant should start promptly");
+
+        adapter
+            .stop(&managed, Duration::from_secs(3))
+            .await
+            .expect("managed process tree should stop");
+        let managed_exit =
+            tokio::time::timeout(Duration::from_secs(3), managed.wait_for_exit()).await;
+        if managed_exit.is_err() {
+            let _ = adapter.stop(&unrelated, Duration::from_secs(3)).await;
+        }
+        managed_exit
+            .expect("managed process tree output should close promptly")
+            .expect("managed process tree should exit");
+        assert!(unrelated.child.lock().await.try_wait().unwrap().is_none());
+        adapter
+            .stop(&unrelated, Duration::from_secs(3))
+            .await
+            .expect("unrelated process should remain stoppable");
+        unrelated
+            .wait_for_exit()
+            .await
+            .expect("unrelated process should exit");
+    }
+
+    #[tokio::test]
     async fn streams_stdout_and_stderr_separately() {
         let service = configured_service(
             std::env::current_exe().expect("test executable should be available"),
@@ -925,6 +1033,32 @@ mod tests {
             if std::env::var_os("DEVDECK_PROCESS_TEST_FAIL").is_some() {
                 std::process::exit(17);
             }
+            if std::env::var_os("DEVDECK_PROCESS_TEST_SPAWN_DESCENDANT").is_some()
+                && std::env::var_os("DEVDECK_PROCESS_TEST_DESCENDANT").is_none()
+            {
+                use std::io::Write;
+
+                let mut child = std::process::Command::new(
+                    std::env::current_exe().expect("test executable should be available"),
+                )
+                .args([
+                    "--exact",
+                    "infrastructure::native_process::tests::child_process_helper",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("DEVDECK_PROCESS_TEST_CHILD", "1")
+                .env("DEVDECK_PROCESS_TEST_HOLD", "1")
+                .env("DEVDECK_PROCESS_TEST_HOLD_MS", "5000")
+                .env("DEVDECK_PROCESS_TEST_DESCENDANT", "1")
+                .spawn()
+                .expect("managed descendant should spawn");
+                println!("managed-descendant-ready:{}", child.id());
+                std::io::stdout()
+                    .flush()
+                    .expect("descendant marker should flush");
+                let _ = child.wait();
+            }
             if let Some(output) = std::env::var_os("DEVDECK_PROCESS_TEST_OUTPUT") {
                 use std::io::Write;
 
@@ -952,7 +1086,12 @@ mod tests {
                 }
             }
             if std::env::var_os("DEVDECK_PROCESS_TEST_HOLD").is_some() {
-                tokio::time::sleep(Duration::from_secs(30)).await;
+                let hold_duration = std::env::var("DEVDECK_PROCESS_TEST_HOLD_MS")
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map(Duration::from_millis)
+                    .unwrap_or(Duration::from_secs(30));
+                tokio::time::sleep(hold_duration).await;
             }
         }
     }

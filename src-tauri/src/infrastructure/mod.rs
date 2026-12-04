@@ -1,6 +1,7 @@
 mod configuration;
 mod native_process;
 mod process_logs;
+mod process_tree;
 mod sqlite;
 
 pub use configuration::{ConfigurationCodecError, from_yaml, to_yaml};
