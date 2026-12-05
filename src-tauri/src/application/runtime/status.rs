@@ -141,6 +141,7 @@ impl RuntimeResult {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceRuntimeStatus {
+    pub health: crate::domain::HealthSnapshot,
     pub service_id: ServiceId,
     pub state: ProcessState,
     pub readiness: &'static str,

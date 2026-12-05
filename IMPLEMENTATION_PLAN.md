@@ -311,7 +311,7 @@ Verifikasi fondasi mencakup 20 tes browser Microsoft Edge di Windows: label/erro
 
 Verifikasi workspace menambah 15 tes browser untuk CRUD, validasi, error/retry, respons pemilihan project yang terlambat, argumen persis, environment references, dependency removal, fokus keyboard, dan ukuran 1280/800/360px. Seluruh 35 tes browser lulus, termasuk regresi fokus direktori yang wajib diisi dan pemulihan fokus setelah membatalkan penghapusan. Dashboard, panel service, dan form juga ditinjau secara visual pada dua tema. Pengujian jendela Tauri dilewati sesuai permintaan pengguna; Linux/macOS belum diuji.
 
-Aktivitas proses, PID, last exit, dan jumlah layanan aktif/gagal terhubung ke snapshot application core melalui typed IPC runtime. Health/readiness tetap `not_checked`; execution history mengikuti fase berikutnya. Log viewer membaca output tersimpan dan menerima notifikasi pembaruan. Nilai konfigurasi dan status proses tetap dibedakan; environment values tidak ditampilkan pada panel detail.
+Aktivitas proses, PID, last exit, jumlah layanan aktif/gagal, serta health terhubung ke snapshot application core melalui typed IPC runtime. Readiness tetap `not_checked`; execution history mengikuti fase berikutnya. Log viewer membaca output tersimpan dan menerima notifikasi pembaruan. Nilai konfigurasi dan status proses tetap dibedakan; environment values tidak ditampilkan pada panel detail.
 
 Catatan IPC frontend: `src/services/tauri.ts` memetakan nama command ke request/response bertipe. Backend mengirim `devdeck://project-changed` setelah create/update/remove berhasil disimpan, dengan payload versioned yang hanya memuat ID dan jenis perubahan. Frontend memvalidasi payload dan membaca ulang data melalui command; event tidak menjadi sumber konfigurasi ataupun state proses.
 
@@ -354,10 +354,19 @@ Catatan penguatan log/ANSI dan interaksi:
 
 ### Fase 5 — Health dan diagnostics
 
-- [ ] Buat process-alive, TCP, dan HTTP health checks.
+- [x] Buat process-alive, TCP, dan HTTP health checks. (Baru diuji di Windows; Linux/macOS belum diuji.)
 - [ ] Buat port conflict detection dan status readiness.
 - [ ] Buat failure classification dan diagnostics read-only berbasis bukti.
 - [ ] Buat execution history tanpa secret.
+
+Catatan health checks:
+
+- Konfigurasi service menerima `healthCheck` opsional untuk process-alive, TCP, atau HTTP/HTTPS. Form service menyediakan target, expected HTTP status, interval, timeout, serta jumlah failure retries. Pengeditan mempertahankan konfigurasi; memilih None menonaktifkan pemeriksaan. Konfigurasi lama tanpa field tersebut tetap terbaca dengan schema version 1.
+- Core menolak unknown fields, target invalid, port nol, path dengan query/fragment, serta batas di luar interval 100–3.600.000 ms, timeout 10–60.000 ms, dan retries 0–10. HTTP memakai GET dengan exact expected status 200–599, tanpa redirect, proxy, custom headers, atau credentials. Body response tidak dibaca. Reqwest yang sudah menjadi dependency transitif kini dipakai langsung dengan rustls untuk HTTPS dan certificate verification aktif.
+- Monitor mengikuti lifecycle proses, membatasi delapan probe bersamaan, dan menunggu interval setelah setiap hasil. Kegagalan dalam toleransi retries memberi Degraded; kegagalan berikutnya memberi Unhealthy. Hasil sukses memulihkan Healthy dan mereset hitungan. Stop/exit/restart membatalkan probe; generation guard menolak hasil proses lama. Health gagal tidak menjalankan restart atau menghentikan proses.
+- Snapshot runtime menyediakan state Unknown/Healthy/Degraded/Unhealthy, timestamp, consecutive failures, dan issue code aman. Perubahan health memakai revision/event runtime yang sudah ada. UI menampilkan health dan detail pemeriksaan dari core. Readiness tetap `not_checked`; dependency masih mengikuti policy ProcessRunning sampai todo readiness dikerjakan.
+- Empat belas regresi Rust baru memeriksa validasi, kompatibilitas YAML/SQLite, proses native nyata, TCP sukses/refusal, HTTP status/redirect/body, timeout, cancellation koneksi aktif, degradasi/pemulihan, exit/restart/stop, serta error IPC tanpa endpoint atau secret. Suite Rust lengkap: 161 lulus, 0 gagal, 1 child-process helper ignored. Sebelas tes browser baru memeriksa form tiap probe, preservation/removal, validasi/fokus, update health authoritative, dan layout dua tema pada 1280×800/800×600/360×640; total 108 tes browser lulus.
+- Build frontend/typecheck, build native Rust, Clippy `-D warnings`, format, diff check, pemeriksaan desain mekanis, dan inspeksi screenshot lulus. Verifikasi dilakukan di Windows. Linux/macOS, pengujian health pada jendela Tauri interaktif, serta endpoint HTTPS nyata belum diuji.
 
 ### Fase 6 — Credential dan SSH
 

@@ -36,9 +36,39 @@ Rust emits `devdeck://runtime-changed` with `{ "version": 1, "revision": "42" }`
 
 The application owns one orchestrator for each project it has executed. Reading status does not spawn processes or retain an idle orchestrator. Configuration updates and removals share the runtime registry lock and are rejected until the project has stopped. A stopped configuration change retires the old orchestrator after pending output capture finishes; the next action uses the saved configuration.
 
-Desktop defaults are four concurrent startups, a 30-second startup timeout per service, and a 10-second shutdown timeout per service. Dependency readiness explicitly means process running, which does not imply service ready. Restart policy remains manual by default. Health checks and credential resolution belong to their later implementation tasks.
+Desktop defaults are four concurrent startups, a 30-second startup timeout per service, and a 10-second shutdown timeout per service. Dependency readiness explicitly means process running, which does not imply service ready. Restart policy remains manual by default. Credential resolution belongs to its later implementation task.
 
 Closing the application cancels pending startup, stops all managed projects, waits for output capture and supervision, then exits. A cleanup failure keeps the window open and exposes the remaining state for retry. Only processes owned by the existing adapters are stopped. The Windows close integration has been type-checked; interactive Tauri window testing is skipped at the user's request.
+
+## Health monitoring
+
+Services accept an optional `healthCheck`. Existing configurations without this field keep monitoring disabled and retain schema version 1. The service form supports None, Process alive, TCP connection, and HTTP endpoint, including HTTPS. Editing a service preserves its configured check; selecting None removes it. Saving configuration does not run a check or start a process.
+
+```json
+{
+  "healthCheck": {
+    "probe": {
+      "type": "http",
+      "host": "127.0.0.1",
+      "port": 8080,
+      "path": "/health",
+      "https": false,
+      "expectedStatus": 200
+    },
+    "intervalMs": 5000,
+    "timeoutMs": 1000,
+    "retries": 2
+  }
+}
+```
+
+Other probe shapes are `{ "type": "process_alive" }` and `{ "type": "tcp", "host": "127.0.0.1", "port": 8080 }`. Core validation rejects unknown fields, invalid hosts, zero ports, paths with queries or fragments, and invalid limits. Interval is 100–3,600,000 ms, timeout is 10–60,000 ms, and retries are 0–10. Expected HTTP status is an exact match from 200–599. Hosts accept DNS names or IPv4/IPv6 addresses without a scheme, credentials, brackets, or path.
+
+The native adapter checks its owned process, opens a TCP connection, or sends an HTTP GET. HTTP checks inspect status without reading the response body and disable redirects and proxies. HTTPS uses reqwest with rustls and certificate verification enabled. Check requests do not accept custom headers or credentials. Runtime errors expose fixed issue codes rather than endpoint, response, or internal error text.
+
+The lifecycle starts monitoring when a configured service runs, limits the application to eight concurrent probes, and waits the configured interval after each completed check. Failed checks within the retry allowance produce `degraded`; the next consecutive failure produces `unhealthy`. A successful check restores `healthy` and clears the failure count. Checks continue after failures and do not stop or restart the process. Stop, exit, and restart cancel the active probe; generation checks reject stale results.
+
+Each service runtime snapshot includes `health` with `state`, `checkedAtUnixMs`, `consecutiveFailures`, and `issue`. State is `unknown`, `healthy`, `degraded`, or `unhealthy`. Issue is null or `timeout`, `connection_failed`, `unexpected_http_status`, or `check_failed`. Health changes use the existing revision notifications. Stopped and unconfigured services have an unknown snapshot without a timestamp. The detail panel renders health, target, limits, timestamp, and a fixed failure description. Process state and readiness remain separate; readiness stays `not_checked` and dependencies still use the existing process-running policy.
 
 ## Service logs
 
@@ -62,6 +92,8 @@ Within the viewer, Ctrl/Cmd+F focuses search; Escape clears search and returns t
 
 ## Verification
 
-`npm run test:ui` runs browser tests with Tauri's official IPC mock. Event tests exercise the real frontend service, asynchronous registration, Strict Mode cleanup, invalid payloads, reconnect, and changes during writes. Control tests cover authoritative states, busy requests, partial errors, Stop All during startup, stale responses, and small windows. Log tests cover on-demand loading, stream/search filters, clipboard success/denial, clearing without deleting, auto-scroll pause/resume, stale console responses, errors/reconnect, notification bursts, wrapping, ANSI styles and contrast, malformed payloads, keyboard/focus, selection preservation, a changing 500-entry window, and both themes at 1280/800/360px.
+`npm run test:ui` runs browser tests with Tauri's official IPC mock. Event tests exercise the real frontend service, asynchronous registration, Strict Mode cleanup, invalid payloads, reconnect, and changes during writes. Control tests cover authoritative states, busy requests, partial errors, Stop All during startup, stale responses, and small windows. Health tests cover all probe forms, preservation and removal during edits, invalid targets and limits, authoritative status updates, keyboard focus, and both themes at 1280/800/360px. Log tests cover on-demand loading, stream/search filters, clipboard success/denial, clearing without deleting, auto-scroll pause/resume, stale console responses, errors/reconnect, notification bursts, wrapping, ANSI styles and contrast, malformed payloads, keyboard/focus, selection preservation, a changing 500-entry window, and both themes at 1280/800/360px.
 
 `cargo test --lib` from `src-tauri` includes command tests using Tauri's mock runtime, a real migrated SQLite database, and native child processes. Runtime tests also cover request cancellation, concurrent actions, shutdown retry, unsupported adapters, and output persistence before shutdown. Log tests exercise rotated-file ordering, entry/byte limits, corrupt and oversized files, service isolation, safe storage errors, native notifications, every UTF-8/SGR chunk boundary, malicious terminal controls, credential/private-key redaction, stream/process separation, EOF flushing, lost bytes, legacy records, and 4 MiB of real native output. These tests do not open a desktop window.
+
+Health tests also use local TCP/HTTP servers and owned native processes to check success, connection refusal, unexpected status, redirect refusal, header timeout, cancellation of an open connection, retry thresholds, recovery, exit and restart cleanup, safe IPC errors, and YAML/SQLite round trips. The current verification ran on Windows: 161 Rust tests passed with one ignored child-process helper, and all 108 browser tests passed. Frontend build, native Rust build, Clippy with warnings denied, formatting, and diff checks passed. Linux, macOS, interactive Tauri health testing, and a live HTTPS endpoint were not tested.

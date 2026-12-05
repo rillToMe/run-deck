@@ -16,6 +16,7 @@ import type {
 } from "../../services/tauri";
 import { projectErrorMessage } from "../projects/projectErrors";
 import { EnvironmentEditor } from "./EnvironmentEditor";
+import { HealthCheckFields } from "./HealthCheckFields";
 import {
   serviceDraft,
   serviceFormValues,
@@ -289,6 +290,12 @@ export function ServiceForm({
               ))}
           </div>
         </fieldset>
+        <HealthCheckFields
+          values={values.health}
+          errors={errors}
+          disabled={pending}
+          onChange={(health) => change({ health })}
+        />
         <EnvironmentEditor
           fields={values.environment}
           errors={errors}

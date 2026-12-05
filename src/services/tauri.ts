@@ -7,6 +7,25 @@ export type AdapterKind = "native_process" | "ssh_tunnel" | "http_tunnel";
 export type EnvironmentValue =
   { type: "literal"; value: string } | { type: "secret_ref"; value: string };
 
+export type HealthProbe =
+  | { type: "process_alive" }
+  | { type: "tcp"; host: string; port: number }
+  | {
+      type: "http";
+      host: string;
+      port: number;
+      path: string;
+      https: boolean;
+      expectedStatus: number;
+    };
+
+export interface HealthCheck {
+  probe: HealthProbe;
+  intervalMs: number;
+  timeoutMs: number;
+  retries: number;
+}
+
 export interface ProjectDraft {
   id: string;
   name: string;
@@ -26,6 +45,7 @@ export interface ServiceDraft {
   environment: Record<string, EnvironmentValue>;
   enabled: boolean;
   dependencies: string[];
+  healthCheck?: HealthCheck | null;
 }
 
 export interface ProjectSummary {

@@ -15,6 +15,8 @@ use tokio::{
     time::Instant,
 };
 
+mod health;
+
 use crate::domain::{
     AdapterError, AdapterErrorKind, AdapterOperation, AdapterRuntime, ProcessExit, ProcessIdentity,
     ProcessOutput, ProcessState, ProjectId, RuntimeInfo, Service, ServiceAdapter, ServiceId,
@@ -129,6 +131,7 @@ pub(super) struct LifecycleEvent {
 }
 
 struct LifecycleStatus<R> {
+    health: crate::domain::HealthSnapshot,
     state: ProcessState,
     generation: u64,
     stop_revision: u64,
@@ -143,6 +146,7 @@ struct LifecycleStatus<R> {
 }
 
 pub(crate) struct LifecycleSnapshot {
+    pub health: crate::domain::HealthSnapshot,
     pub state: ProcessState,
     pub identity: Option<ProcessIdentity>,
     pub last_exit: Option<ProcessExit>,
@@ -215,13 +219,16 @@ impl<R> LifecycleStatus<R> {
             });
         }
         self.state = next;
+        if next != ProcessState::Running {
+            self.health = crate::domain::HealthSnapshot::default();
+        }
         self.changed();
         Ok(())
     }
 }
 
 pub struct ServiceLifecycle<A: ServiceAdapter> {
-    adapter: A,
+    adapter: Arc<A>,
     service: Service,
     project_id: Option<ProjectId>,
     output_sink: Option<Arc<dyn ProcessOutputSink>>,
@@ -235,7 +242,7 @@ pub struct ServiceLifecycle<A: ServiceAdapter> {
     dropped_forwarded_output_bytes: Arc<AtomicU64>,
 }
 
-impl<A: ServiceAdapter> ServiceLifecycle<A> {
+impl<A: ServiceAdapter + 'static> ServiceLifecycle<A> {
     pub fn new(service: Service, adapter: A) -> Self {
         Self::with_output_sink_inner(
             service,
@@ -291,12 +298,13 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
     ) -> Self {
         let (_, output_receiver) = mpsc::channel(1);
         Self {
-            adapter,
+            adapter: Arc::new(adapter),
             service,
             project_id,
             output_sink,
             operation: Mutex::new(()),
             status: Arc::new(StdMutex::new(LifecycleStatus {
+                health: crate::domain::HealthSnapshot::default(),
                 state: ProcessState::Stopped,
                 generation: 0,
                 stop_revision: 0,
@@ -787,6 +795,7 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
     pub(crate) fn snapshot(&self) -> LifecycleSnapshot {
         let status = self.status();
         LifecycleSnapshot {
+            health: status.health.clone(),
             state: status.state,
             identity: status.identity.clone(),
             last_exit: status.last_exit.clone(),
@@ -858,11 +867,16 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
         let status = self.status.clone();
         let shutdown = self.monitor_shutdown.clone();
         let service_id = self.service.id().clone();
+        let health_adapter = self.adapter.clone();
+        let health_runtime = runtime.clone();
+        let health_configuration = self.service.health_check().cloned();
+        let health_status = status.clone();
         tokio::spawn(async move {
             let result = tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => return,
                 result = runtime.wait_for_exit() => result,
+                _ = health::monitor(health_adapter, health_runtime, health_configuration, health_status, generation) => return,
             };
 
             let mut status = status.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1098,7 +1112,7 @@ mod tests {
         (name.to_owned(), EnvironmentValue::Literal("1".to_owned()))
     }
 
-    async fn wait_for_state<A: ServiceAdapter>(
+    async fn wait_for_state<A: ServiceAdapter + 'static>(
         lifecycle: &ServiceLifecycle<A>,
         expected: ProcessState,
     ) {

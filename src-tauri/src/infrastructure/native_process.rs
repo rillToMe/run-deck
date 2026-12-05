@@ -5,7 +5,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -31,6 +31,8 @@ const OUTPUT_READ_BUFFER_SIZE: usize = 4096;
 pub struct NativeProcessAdapter;
 
 pub struct NativeProcessRuntime {
+    alive: AtomicBool,
+    health: Option<super::health::HealthProbeRunner>,
     // Drop process-tree guard before Child so its PID still anchors the POSIX group.
     process_tree: ManagedProcessTree,
     child: tokio::sync::Mutex<Child>,
@@ -45,6 +47,7 @@ pub struct NativeProcessRuntime {
 pub struct PreparedProcess {
     command: Command,
     service_id: ServiceId,
+    health: Option<super::health::HealthProbeRunner>,
 }
 
 impl AdapterRuntime for NativeProcessRuntime {
@@ -77,6 +80,7 @@ impl AdapterRuntime for NativeProcessRuntime {
                 false,
             )
         })?;
+        self.alive.store(false, Ordering::SeqCst);
         self.process_tree
             .cleanup_after_exit()
             .await
@@ -151,6 +155,11 @@ impl ServiceAdapter for NativeProcessAdapter {
         Ok(PreparedProcess {
             command,
             service_id: service.id().clone(),
+            health: service
+                .health_check()
+                .cloned()
+                .map(|check| super::health::HealthProbeRunner::new(check, service.id()))
+                .transpose()?,
         })
     }
 
@@ -239,6 +248,8 @@ impl ServiceAdapter for NativeProcessAdapter {
         ];
 
         Ok(NativeProcessRuntime {
+            alive: AtomicBool::new(true),
+            health: prepared.health,
             child: tokio::sync::Mutex::new(child),
             process_tree,
             info: Mutex::new(RuntimeInfo {
@@ -257,9 +268,37 @@ impl ServiceAdapter for NativeProcessAdapter {
 
     async fn health_check(
         &self,
-        _runtime: &Self::Runtime,
+        runtime: &Self::Runtime,
     ) -> Result<Option<HealthStatus>, AdapterError> {
-        Ok(None)
+        let Some(probe) = &runtime.health else {
+            return Ok(None);
+        };
+        if let Ok(mut child) = runtime.child.try_lock() {
+            match child.try_wait() {
+                Ok(Some(exit)) => {
+                    runtime.alive.store(false, Ordering::SeqCst);
+                    set_exit_code(&runtime.info, exit.code());
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    return Err(AdapterError::new(
+                        runtime.service_id.clone(),
+                        AdapterOperation::HealthCheck,
+                        AdapterErrorKind::Io,
+                        "Could not inspect the managed process",
+                        true,
+                    ));
+                }
+            }
+        }
+        if !runtime.alive.load(Ordering::SeqCst) {
+            return Ok(Some(HealthStatus::Unhealthy("process_exited".to_owned())));
+        }
+        let result = probe.run(&runtime.service_id).await?;
+        if !runtime.alive.load(Ordering::SeqCst) {
+            return Ok(Some(HealthStatus::Unhealthy("process_exited".to_owned())));
+        }
+        Ok(Some(result))
     }
 
     async fn stop(&self, runtime: &Self::Runtime, timeout: Duration) -> Result<(), AdapterError> {
@@ -282,6 +321,7 @@ impl ServiceAdapter for NativeProcessAdapter {
                     error.kind() == io::ErrorKind::TimedOut,
                 )
             })?;
+        runtime.alive.store(false, Ordering::SeqCst);
         set_exit_code(&runtime.info, status.code());
         Ok(())
     }
@@ -791,6 +831,68 @@ mod tests {
         assert!(runtime.child.lock().await.try_wait().unwrap().is_some());
         assert_eq!(runtime.runtime_info().process_id, Some(process_id));
         std::fs::remove_dir(working_directory).expect("working directory should be removable");
+    }
+
+    #[tokio::test]
+    async fn process_alive_health_follows_owned_process_stop_and_exit() {
+        let service = configured_service(
+            std::env::current_exe().expect("test executable"),
+            vec![
+                "--exact".to_owned(),
+                "infrastructure::native_process::tests::child_process_helper".to_owned(),
+                "--ignored".to_owned(),
+                "--nocapture".to_owned(),
+            ],
+            None,
+            BTreeMap::from([
+                (
+                    "DEVDECK_PROCESS_TEST_CHILD".to_owned(),
+                    EnvironmentValue::Literal("1".to_owned()),
+                ),
+                (
+                    "DEVDECK_PROCESS_TEST_HOLD".to_owned(),
+                    EnvironmentValue::Literal("1".to_owned()),
+                ),
+                (
+                    "DEVDECK_PROCESS_TEST_HOLD_MS".to_owned(),
+                    EnvironmentValue::Literal("100".to_owned()),
+                ),
+            ]),
+        )
+        .with_health_check(Some(crate::domain::HealthCheck {
+            probe: crate::domain::HealthProbe::ProcessAlive {},
+            interval_ms: 100,
+            timeout_ms: 500,
+            retries: 0,
+        }))
+        .expect("health configuration");
+        let adapter = NativeProcessAdapter;
+        let runtime = adapter
+            .start(adapter.prepare(&service).await.expect("prepare"))
+            .await
+            .expect("start");
+        assert_eq!(
+            adapter.health_check(&runtime).await.expect("alive"),
+            Some(HealthStatus::Healthy)
+        );
+        adapter
+            .stop(&runtime, Duration::from_secs(3))
+            .await
+            .expect("stop");
+        assert_eq!(
+            adapter.health_check(&runtime).await.expect("stopped"),
+            Some(HealthStatus::Unhealthy("process_exited".to_owned()))
+        );
+        runtime.wait_for_exit().await.expect("join stopped process");
+        let runtime = adapter
+            .start(adapter.prepare(&service).await.expect("prepare"))
+            .await
+            .expect("start");
+        runtime.wait_for_exit().await.expect("natural exit");
+        assert_eq!(
+            adapter.health_check(&runtime).await.expect("exited"),
+            Some(HealthStatus::Unhealthy("process_exited".to_owned()))
+        );
     }
 
     #[tokio::test]

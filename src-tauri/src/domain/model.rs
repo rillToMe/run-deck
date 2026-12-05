@@ -5,7 +5,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{DependencyGraph, DomainError};
+use super::{DependencyGraph, DomainError, HealthCheck};
 
 macro_rules! identifier_type {
     ($type_name:ident, $label:literal) => {
@@ -128,6 +128,7 @@ pub struct Service {
     environment: BTreeMap<String, EnvironmentValue>,
     enabled: bool,
     dependencies: Vec<ServiceId>,
+    health_check: Option<HealthCheck>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -142,6 +143,8 @@ struct ServiceData {
     environment: BTreeMap<String, EnvironmentValue>,
     enabled: bool,
     dependencies: Vec<ServiceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    health_check: Option<HealthCheck>,
 }
 
 impl Service {
@@ -165,12 +168,16 @@ impl Service {
             environment,
             enabled,
             dependencies,
+            health_check: None,
         };
         service.validate()?;
         Ok(service)
     }
 
     pub fn validate(&self) -> Result<(), DomainError> {
+        if let Some(check) = &self.health_check {
+            check.validate()?;
+        }
         if self.name.trim().is_empty() {
             return Err(DomainError::EmptyServiceName);
         }
@@ -237,6 +244,16 @@ impl Service {
     pub fn dependencies(&self) -> &[ServiceId] {
         &self.dependencies
     }
+
+    pub fn health_check(&self) -> Option<&HealthCheck> {
+        self.health_check.as_ref()
+    }
+
+    pub fn with_health_check(mut self, check: Option<HealthCheck>) -> Result<Self, DomainError> {
+        self.health_check = check;
+        self.validate()?;
+        Ok(self)
+    }
 }
 
 impl TryFrom<ServiceData> for Service {
@@ -252,7 +269,8 @@ impl TryFrom<ServiceData> for Service {
             value.environment,
             value.enabled,
             value.dependencies,
-        )
+        )?
+        .with_health_check(value.health_check)
     }
 }
 
@@ -267,6 +285,7 @@ impl From<Service> for ServiceData {
             environment: value.environment,
             enabled: value.enabled,
             dependencies: value.dependencies,
+            health_check: value.health_check,
         }
     }
 }

@@ -165,6 +165,12 @@ export async function installWorkspaceFixture(
               serviceId: service.id,
               state: "stopped",
               readiness: "not_checked",
+              health: {
+                state: "unknown",
+                checkedAtUnixMs: null,
+                consecutiveFailures: 0,
+                issue: null,
+              },
               processId: null,
               lastExit: null,
               lastError: null,

@@ -40,6 +40,8 @@ struct ServiceDraft {
     environment: std::collections::BTreeMap<String, EnvironmentValue>,
     enabled: bool,
     dependencies: Vec<String>,
+    #[serde(default)]
+    health_check: Option<crate::domain::HealthCheck>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,7 +85,8 @@ impl ProjectDraft {
                             .into_iter()
                             .map(ServiceId::new)
                             .collect::<Result<Vec<_>, _>>()?,
-                    )
+                    )?
+                    .with_health_check(service.health_check)
                 })
                 .collect::<Result<Vec<_>, DomainError>>()?,
         )
@@ -188,6 +191,7 @@ mod tests {
 
     fn service(id: &str, dependencies: &[&str]) -> ServiceDraft {
         ServiceDraft {
+            health_check: None,
             id: id.to_owned(),
             name: id.to_owned(),
             adapter: AdapterKind::NativeProcess,

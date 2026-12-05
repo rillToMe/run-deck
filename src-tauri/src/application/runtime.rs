@@ -161,6 +161,7 @@ impl<A: ServiceAdapter + 'static> RuntimeController<A> {
             .services()
             .iter()
             .map(|service| ServiceRuntimeStatus {
+                health: crate::domain::HealthSnapshot::default(),
                 service_id: service.id().clone(),
                 state: ProcessState::Stopped,
                 readiness: "not_checked",
@@ -215,6 +216,7 @@ impl<A: ServiceAdapter + 'static> RuntimeController<A> {
                 snapshot.state != ProcessState::Stopped || snapshot.cleanup_required;
             let startable = service.enabled();
             services.push(ServiceRuntimeStatus {
+                health: snapshot.health,
                 service_id: service.id().clone(),
                 state: snapshot.state,
                 readiness: "not_checked",

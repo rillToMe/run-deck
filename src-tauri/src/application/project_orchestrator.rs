@@ -677,7 +677,7 @@ impl<A: ServiceAdapter> Drop for ProjectOrchestrator<A> {
     }
 }
 
-async fn start_service<A: ServiceAdapter>(
+async fn start_service<A: ServiceAdapter + 'static>(
     service_id: ServiceId,
     lifecycle: Arc<ServiceLifecycle<A>>,
     dependencies: Vec<(ServiceId, Arc<ServiceLifecycle<A>>)>,

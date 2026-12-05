@@ -11,6 +11,7 @@ use tauri::{
 use super::project_events::PROJECT_CHANGED_EVENT;
 use crate::infrastructure::SqliteProjectRepository;
 
+mod health_tests;
 mod log_tests;
 mod runtime_tests;
 

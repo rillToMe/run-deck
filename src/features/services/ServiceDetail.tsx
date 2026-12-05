@@ -5,6 +5,7 @@ import type { ProjectDraft, ServiceDraft } from "../../services/tauri";
 import { adapterLabels } from "./serviceFormModel";
 import type { ServiceRuntimeStatus } from "../../services/runtime";
 import { ProcessStatus } from "./ServiceControls";
+import { HealthDetails, HealthStatus } from "./ServiceHealth";
 
 interface ServiceDetailProps {
   service: ServiceDraft;
@@ -67,6 +68,12 @@ export function ServiceDetail({
           </dd>
         </div>
         <div>
+          <dt>Health</dt>
+          <dd>
+            <HealthStatus check={service.healthCheck} runtime={runtime} />
+          </dd>
+        </div>
+        <div>
           <dt>Readiness</dt>
           <dd className="workspace-help">Not checked</dd>
         </div>
@@ -93,6 +100,9 @@ export function ServiceDetail({
         <p className="workspace-help service-runtime-error">
           {runtime.lastError.message}
         </p>
+      )}
+      {service.healthCheck && (
+        <HealthDetails check={service.healthCheck} runtime={runtime} />
       )}
       <section className="service-detail-section">
         <h3>Command</h3>

@@ -2,6 +2,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DomainError {
+    #[error("Health check configuration is invalid")]
+    InvalidHealthCheck,
     #[error("{0} must not be empty")]
     EmptyIdentifier(&'static str),
     #[error("Project name must not be empty")]

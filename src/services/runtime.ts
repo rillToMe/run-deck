@@ -6,6 +6,18 @@ export type ProcessState =
 export type RuntimeAction =
   "start" | "stop" | "restart" | "run_all" | "stop_all";
 
+export interface HealthSnapshot {
+  state: "unknown" | "healthy" | "degraded" | "unhealthy";
+  checkedAtUnixMs: number | null;
+  consecutiveFailures: number;
+  issue:
+    | "timeout"
+    | "connection_failed"
+    | "unexpected_http_status"
+    | "check_failed"
+    | null;
+}
+
 export interface RuntimeIssue {
   serviceId: string | null;
   code: string;
@@ -24,6 +36,7 @@ export interface ServiceRuntimeStatus {
   serviceId: string;
   state: ProcessState;
   readiness: "not_checked";
+  health: HealthSnapshot;
   processId: number | null;
   lastExit: { code: number | null; success: boolean } | null;
   lastError: RuntimeIssue | null;

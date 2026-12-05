@@ -64,6 +64,31 @@ mod tests {
         assert_eq!(decoded, original);
         assert!(encoded.contains("schema_version: 1"));
         assert!(encoded.contains("secret_ref"));
+        assert!(!encoded.contains("healthCheck"));
+        assert!(decoded.project().services()[0].health_check().is_none());
+    }
+
+    #[test]
+    fn health_checks_round_trip_without_changing_legacy_schema() {
+        for probe in [
+            serde_json::json!({ "type": "process_alive" }),
+            serde_json::json!({ "type": "tcp", "host": "localhost", "port": 8080 }),
+            serde_json::json!({ "type": "http", "host": "::1", "port": 443, "path": "/health", "https": true, "expectedStatus": 204 }),
+        ] {
+            let check = serde_json::json!({ "probe": probe, "intervalMs": 1000, "timeoutMs": 500, "retries": 2 });
+            let mut value = serde_json::to_value(configuration()).expect("configuration");
+            value["project"]["services"][0]["healthCheck"] = check.clone();
+            let original = serde_json::from_value::<ProjectConfiguration>(value)
+                .expect("health configuration");
+            let encoded = to_yaml(&original).expect("YAML");
+            let decoded = from_yaml(&encoded).expect("round trip");
+            assert_eq!(decoded, original);
+            assert_eq!(
+                serde_json::to_value(decoded).expect("JSON")["project"]["services"][0]["healthCheck"],
+                check
+            );
+            assert!(encoded.contains("schema_version: 1"));
+        }
     }
 
     #[test]
