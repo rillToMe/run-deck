@@ -1,10 +1,12 @@
-import { invokeRuntime } from "./tauri";
+import { invokeRuntime, type ListenPort } from "./tauri";
 import { subscribeEvent, type EventHandlers } from "./events";
 
 export type ProcessState =
   "stopped" | "starting" | "running" | "stopping" | "failed";
 export type RuntimeAction =
   "start" | "stop" | "restart" | "run_all" | "stop_all";
+
+export type ReadinessState = "not_checked" | "waiting" | "ready" | "not_ready";
 
 export interface HealthSnapshot {
   state: "unknown" | "healthy" | "degraded" | "unhealthy";
@@ -35,7 +37,8 @@ export interface RuntimeResult {
 export interface ServiceRuntimeStatus {
   serviceId: string;
   state: ProcessState;
-  readiness: "not_checked";
+  readiness: ReadinessState;
+  portConflict: ListenPort | null;
   health: HealthSnapshot;
   processId: number | null;
   lastExit: { code: number | null; success: boolean } | null;

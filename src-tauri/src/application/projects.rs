@@ -42,6 +42,10 @@ struct ServiceDraft {
     dependencies: Vec<String>,
     #[serde(default)]
     health_check: Option<crate::domain::HealthCheck>,
+    #[serde(default)]
+    ports: Vec<crate::domain::ListenPort>,
+    #[serde(default)]
+    readiness_policy: crate::domain::ReadinessPolicy,
 }
 
 #[derive(Debug, Deserialize)]
@@ -86,7 +90,8 @@ impl ProjectDraft {
                             .map(ServiceId::new)
                             .collect::<Result<Vec<_>, _>>()?,
                     )?
-                    .with_health_check(service.health_check)
+                    .with_health_check(service.health_check)?
+                    .with_startup_policy(service.ports, service.readiness_policy)
                 })
                 .collect::<Result<Vec<_>, DomainError>>()?,
         )
@@ -192,6 +197,8 @@ mod tests {
     fn service(id: &str, dependencies: &[&str]) -> ServiceDraft {
         ServiceDraft {
             health_check: None,
+            ports: Vec::new(),
+            readiness_policy: crate::domain::ReadinessPolicy::NotChecked,
             id: id.to_owned(),
             name: id.to_owned(),
             adapter: AdapterKind::NativeProcess,

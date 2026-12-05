@@ -14,6 +14,7 @@ use crate::infrastructure::SqliteProjectRepository;
 mod health_tests;
 mod log_tests;
 mod runtime_tests;
+mod startup_tests;
 
 struct Fixture {
     _app: tauri::App<MockRuntime>,

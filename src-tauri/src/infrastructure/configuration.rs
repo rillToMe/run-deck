@@ -78,6 +78,9 @@ mod tests {
             let check = serde_json::json!({ "probe": probe, "intervalMs": 1000, "timeoutMs": 500, "retries": 2 });
             let mut value = serde_json::to_value(configuration()).expect("configuration");
             value["project"]["services"][0]["healthCheck"] = check.clone();
+            value["project"]["services"][0]["ports"] =
+                serde_json::json!([{ "host": "::1", "port": 8080 }]);
+            value["project"]["services"][0]["readinessPolicy"] = serde_json::json!("health_check");
             let original = serde_json::from_value::<ProjectConfiguration>(value)
                 .expect("health configuration");
             let encoded = to_yaml(&original).expect("YAML");

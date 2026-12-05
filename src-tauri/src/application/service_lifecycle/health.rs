@@ -76,6 +76,14 @@ pub(super) async fn monitor<A: ServiceAdapter>(
                 consecutive_failures: failures,
                 issue,
             };
+            if issue.is_none()
+                && current
+                    .last_error
+                    .as_ref()
+                    .is_some_and(|error| error.kind == AdapterErrorKind::ReadinessTimeout)
+            {
+                current.last_error = None;
+            }
             current.changed();
         }
         tokio::time::sleep(Duration::from_millis(check.interval_ms)).await;

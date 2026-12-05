@@ -6,6 +6,11 @@ import { adapterLabels } from "./serviceFormModel";
 import type { ServiceRuntimeStatus } from "../../services/runtime";
 import { ProcessStatus } from "./ServiceControls";
 import { HealthDetails, HealthStatus } from "./ServiceHealth";
+import {
+  ReadinessStatus,
+  portAddress,
+  readinessPolicyLabels,
+} from "./ReadinessStatus";
 
 interface ServiceDetailProps {
   service: ServiceDraft;
@@ -75,7 +80,9 @@ export function ServiceDetail({
         </div>
         <div>
           <dt>Readiness</dt>
-          <dd className="workspace-help">Not checked</dd>
+          <dd>
+            <ReadinessStatus runtime={runtime} />
+          </dd>
         </div>
         <div>
           <dt>Last exit</dt>
@@ -86,8 +93,16 @@ export function ServiceDetail({
           </dd>
         </div>
         <div>
-          <dt>Port</dt>
-          <dd className="workspace-help">Not available</dd>
+          <dt>TCP ports</dt>
+          <dd className="workspace-help">
+            {service.ports?.length
+              ? service.ports.map((port, index) => (
+                  <div key={index}>
+                    <code>{portAddress(port)}</code>
+                  </div>
+                ))
+              : "Not configured"}
+          </dd>
         </div>
         <div>
           <dt>Service ID</dt>
@@ -99,6 +114,17 @@ export function ServiceDetail({
       {runtime?.lastError && (
         <p className="workspace-help service-runtime-error">
           {runtime.lastError.message}
+        </p>
+      )}
+      {runtime?.portConflict && (
+        <p className="workspace-help service-runtime-error">
+          Conflicting TCP address:{" "}
+          <code>{portAddress(runtime.portConflict)}</code>
+        </p>
+      )}
+      {service.readinessPolicy && service.readinessPolicy !== "not_checked" && (
+        <p className="workspace-help">
+          Readiness policy: {readinessPolicyLabels[service.readinessPolicy]}
         </p>
       )}
       {service.healthCheck && (

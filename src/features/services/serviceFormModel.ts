@@ -2,6 +2,7 @@ import type {
   AdapterKind,
   HealthCheck,
   ProjectDraft,
+  ReadinessPolicy,
   ServiceDraft,
 } from "../../services/tauri";
 
@@ -28,6 +29,14 @@ export interface ServiceFormValues {
   enabled: boolean;
   dependencies: string[];
   health: HealthFormValues;
+  ports: PortField[];
+  readinessPolicy: ReadinessPolicy;
+}
+
+export interface PortField {
+  key: string;
+  host: string;
+  port: string;
 }
 
 export interface HealthFormValues {
@@ -75,6 +84,12 @@ export function serviceFormValues(service?: ServiceDraft): ServiceFormValues {
     ),
     enabled: service?.enabled ?? true,
     dependencies: [...(service?.dependencies ?? [])],
+    readinessPolicy: service?.readinessPolicy ?? "not_checked",
+    ports: (service?.ports ?? []).map((port) => ({
+      key: crypto.randomUUID(),
+      host: port.host,
+      port: String(port.port),
+    })),
     health: {
       type: probe?.type ?? "none",
       host: probe && "host" in probe ? probe.host : "127.0.0.1",
@@ -97,6 +112,31 @@ export function validateServiceForm(
   if (!values.name.trim()) errors.name = "Enter a service name.";
   if (!values.executable.trim())
     errors.executable = "Enter an executable path or name.";
+  if (
+    values.readinessPolicy === "health_check" &&
+    values.health.type === "none"
+  ) {
+    errors.readinessPolicy =
+      "Choose a health check or use another readiness policy.";
+  }
+  const declared = new Set<string>();
+  for (const port of values.ports) {
+    const validHost = port.host.includes(":")
+      ? /^[0-9a-fA-F:.]+$/.test(port.host)
+      : port.host.split(".").length === 4 &&
+        port.host
+          .split(".")
+          .every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255);
+    if (!validHost)
+      errors[`port-host-${port.key}`] =
+        "Enter an IPv4 or IPv6 address without brackets.";
+    if (!integerInRange(port.port, 1, 65535))
+      errors[`port-number-${port.key}`] = "Enter a port from 1 to 65535.";
+    const address = `${port.host.toLowerCase()}/${Number(port.port)}`;
+    if (declared.has(address))
+      errors[`port-number-${port.key}`] = "Declare each TCP address only once.";
+    declared.add(address);
+  }
   const health = values.health;
   if (health.type !== "none") {
     for (const field of healthNumberFields) {
@@ -173,6 +213,17 @@ export function serviceDraft(values: ServiceFormValues): ServiceDraft {
     enabled: values.enabled,
     dependencies: values.dependencies,
     ...(healthCheck ? { healthCheck } : {}),
+    ...(values.ports.length > 0
+      ? {
+          ports: values.ports.map(({ host, port }) => ({
+            host,
+            port: Number(port),
+          })),
+        }
+      : {}),
+    ...(values.readinessPolicy !== "not_checked"
+      ? { readinessPolicy: values.readinessPolicy }
+      : {}),
   };
 }
 

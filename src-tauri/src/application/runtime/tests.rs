@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    application::{DependencyReadiness, OrchestrationError},
+    application::{DependencyReadiness, LifecycleError, OrchestrationError},
     domain::{
         AdapterError, AdapterErrorKind, AdapterKind, AdapterOperation, AdapterRuntime,
         HealthStatus, ProcessExit, ProcessIdentity, ProcessOutput, RuntimeInfo,
@@ -249,6 +249,57 @@ async fn stop_all_cancels_startup_and_concurrent_commands_cannot_duplicate_proce
 }
 
 #[tokio::test]
+async fn stop_all_cancels_running_service_waiting_for_readiness() {
+    let (controller, repository, control) = setup(1, false).await;
+    let value = serde_json::json!({ "id": "runtime-test", "name": "Test", "rootDirectory": "C:/test", "services": [{ "id": "api", "name": "API", "adapter": "native_process", "command": { "executable": "app", "arguments": [] }, "workingDirectory": null, "environment": {}, "enabled": true, "dependencies": [], "healthCheck": { "probe": { "type": "process_alive" }, "intervalMs": 100, "timeoutMs": 30, "retries": 0 }, "readinessPolicy": "health_check" }] });
+    controller
+        .update_project(&repository, serde_json::from_value(value).expect("draft"))
+        .await
+        .expect("save readiness policy");
+    let active = controller.clone();
+    let storage = repository.clone();
+    let start = tokio::spawn(async move {
+        active
+            .control(&storage, id(), RuntimeAction::RunAll, None)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let status = controller
+                .status(&repository, id())
+                .await
+                .expect("snapshot");
+            if status.services[0].state == ProcessState::Running
+                && status.services[0].readiness == crate::domain::ReadinessState::NotReady
+            {
+                assert!(status.operation.is_some());
+                assert!(status.can_stop_all);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("running before ready");
+    let stopped = controller
+        .control(&repository, id(), RuntimeAction::StopAll, None)
+        .await
+        .expect("cancel readiness and stop");
+    assert_eq!(stopped.services[0].state, ProcessState::Stopped);
+    assert_eq!(
+        stopped.services[0].readiness,
+        crate::domain::ReadinessState::NotReady
+    );
+    start
+        .await
+        .expect("join startup")
+        .expect("cancelled command returns snapshot");
+    assert_eq!(control.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(control.stops.load(Ordering::SeqCst), 1);
+    assert!(controller.shutdown().await);
+}
+
+#[tokio::test]
 async fn aborted_control_releases_busy_flag_and_preserves_lifecycle_cleanup() {
     let (controller, repository, control) = setup(1, false).await;
     controller
@@ -379,6 +430,38 @@ fn error_result_does_not_serialize_internal_causes() {
     );
     assert_eq!(result.outcome, "failed");
     assert!(!result.issues.is_empty());
+}
+
+#[test]
+fn readiness_timeout_returns_a_safe_actionable_error_code() {
+    let result = RuntimeResult::new(
+        RuntimeAction::Start,
+        Err(OrchestrationError::StartupFailed {
+            project_id: id(),
+            started: vec![],
+            not_started: vec![ServiceId::new("api").expect("ID")],
+            cancelled: false,
+            failures: vec![crate::application::ServiceStartFailure::Lifecycle {
+                service_id: ServiceId::new("api").expect("ID"),
+                source: LifecycleError::Adapter(AdapterError::new(
+                    ServiceId::new("api").expect("ID"),
+                    AdapterOperation::HealthCheck,
+                    AdapterErrorKind::ReadinessTimeout,
+                    "private-endpoint-token",
+                    true,
+                )),
+            }],
+        }),
+    );
+    let value = serde_json::to_value(result).expect("runtime error");
+    assert_eq!(value["issues"][0]["code"], "readiness_timeout");
+    assert!(
+        value["issues"][0]["message"]
+            .as_str()
+            .expect("message")
+            .contains("startup timeout")
+    );
+    assert!(!value.to_string().contains("private-endpoint-token"));
 }
 
 #[tokio::test]

@@ -44,6 +44,10 @@ impl RuntimeIssue {
                 "timeout",
                 "The operation timed out. Retry cleanup before starting another process.",
             ),
+            AdapterErrorKind::ReadinessTimeout => (
+                "readiness_timeout",
+                "The service did not become ready before the startup timeout. Check its health configuration and logs, then restart or stop it.",
+            ),
             AdapterErrorKind::DependencyFailed => (
                 "dependency_failed",
                 "A required service is unavailable. Start the dependency before retrying.",
@@ -115,6 +119,7 @@ impl RuntimeResult {
                     match failure {
                         ServiceStartFailure::Lifecycle { service_id, source } | ServiceStartFailure::DependencyCleanup { service_id, source } => value.issues.push(RuntimeIssue::lifecycle(service_id, &source)),
                         ServiceStartFailure::DependencyNotRunning { service_id, .. } => value.issues.push(RuntimeIssue::adapter(service_id, &AdapterErrorKind::DependencyFailed)),
+                        ServiceStartFailure::DependencyNotReady { service_id, .. } => value.issues.push(RuntimeIssue { service_id: Some(service_id), code: "dependency_not_ready", message: "A required service is not ready. Wait for its configured readiness check before starting this service." }),
                         ServiceStartFailure::ExitedDuringStartup { service_id, .. } => value.issues.push(RuntimeIssue::adapter(service_id, &AdapterErrorKind::Other)),
                         ServiceStartFailure::Task(_) => value.issues.push(RuntimeIssue { service_id: None, code: "task_failed", message: "A startup task failed. Refresh state and stop managed services before retrying." }),
                     }
@@ -144,7 +149,8 @@ pub struct ServiceRuntimeStatus {
     pub health: crate::domain::HealthSnapshot,
     pub service_id: ServiceId,
     pub state: ProcessState,
-    pub readiness: &'static str,
+    pub readiness: crate::domain::ReadinessState,
+    pub port_conflict: Option<crate::domain::ListenPort>,
     pub process_id: Option<u32>,
     pub last_exit: Option<ProcessExit>,
     pub last_error: Option<RuntimeIssue>,

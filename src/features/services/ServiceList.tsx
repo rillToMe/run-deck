@@ -4,6 +4,7 @@ import type { ServiceDraft } from "../../services/tauri";
 import { adapterLabels } from "./serviceFormModel";
 import type { ProjectRuntimeStatus } from "../../services/runtime";
 import { ProcessStatus } from "./ServiceControls";
+import { ReadinessStatus } from "./ReadinessStatus";
 
 interface ServiceListProps {
   services: readonly ServiceDraft[];
@@ -87,6 +88,16 @@ export function ServiceList({
                     (status) => status.serviceId === service.id,
                   )}
                 />
+                {service.readinessPolicy &&
+                  service.readinessPolicy !== "not_checked" && (
+                    <div className="service-readiness">
+                      <ReadinessStatus
+                        runtime={runtime?.services.find(
+                          (status) => status.serviceId === service.id,
+                        )}
+                      />
+                    </div>
+                  )}
               </td>
             </tr>
           ))}

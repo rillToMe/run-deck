@@ -26,6 +26,14 @@ export interface HealthCheck {
   retries: number;
 }
 
+export type ReadinessPolicy =
+  "not_checked" | "process_running" | "health_check";
+
+export interface ListenPort {
+  host: string;
+  port: number;
+}
+
 export interface ProjectDraft {
   id: string;
   name: string;
@@ -46,6 +54,8 @@ export interface ServiceDraft {
   enabled: boolean;
   dependencies: string[];
   healthCheck?: HealthCheck | null;
+  ports?: ListenPort[];
+  readinessPolicy?: ReadinessPolicy;
 }
 
 export interface ProjectSummary {

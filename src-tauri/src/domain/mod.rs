@@ -4,6 +4,7 @@ mod dependency_graph;
 mod error;
 mod health;
 mod model;
+mod startup;
 
 pub use adapter::{
     AdapterError, AdapterErrorKind, AdapterOperation, AdapterRuntime, HealthStatus, OutputStream,
@@ -17,3 +18,4 @@ pub use model::{
     AdapterKind, CommandSpec, EnvironmentValue, ProcessState, Project, ProjectId, SecretReference,
     Service, ServiceId,
 };
+pub use startup::{ListenPort, ReadinessPolicy, ReadinessState};

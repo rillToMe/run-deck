@@ -18,6 +18,7 @@ use crate::{
 
 mod concurrency;
 mod individual_stop;
+mod readiness;
 mod recovery;
 mod shutdown;
 
@@ -92,6 +93,7 @@ struct TestControl {
     active: AtomicUsize,
     peak: AtomicUsize,
     next_identity: AtomicU64,
+    healthy: HashMap<String, std::sync::atomic::AtomicBool>,
 }
 
 impl TestControl {
@@ -178,9 +180,15 @@ impl ServiceAdapter for TestAdapter {
 
     async fn health_check(
         &self,
-        _runtime: &Self::Runtime,
+        runtime: &Self::Runtime,
     ) -> Result<Option<HealthStatus>, AdapterError> {
-        Ok(None)
+        Ok(Some(
+            if self.control.healthy[runtime.service_id.as_str()].load(Ordering::SeqCst) {
+                HealthStatus::Healthy
+            } else {
+                HealthStatus::Unhealthy("not ready".to_owned())
+            },
+        ))
     }
 
     async fn stop(&self, runtime: &TestRuntime, _timeout: Duration) -> Result<(), AdapterError> {
@@ -286,6 +294,15 @@ fn setup(
         active: AtomicUsize::new(0),
         peak: AtomicUsize::new(0),
         next_identity: AtomicU64::new(1),
+        healthy: services
+            .iter()
+            .map(|service| {
+                (
+                    service.id().as_str().to_owned(),
+                    std::sync::atomic::AtomicBool::new(true),
+                )
+            })
+            .collect(),
     });
     let orchestrator = ProjectOrchestrator::new(
         project(services),

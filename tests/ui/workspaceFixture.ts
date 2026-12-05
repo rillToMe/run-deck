@@ -164,7 +164,12 @@ export async function installWorkspaceFixture(
             services: project.services.map((service) => ({
               serviceId: service.id,
               state: "stopped",
-              readiness: "not_checked",
+              readiness:
+                !service.readinessPolicy ||
+                service.readinessPolicy === "not_checked"
+                  ? "not_checked"
+                  : "not_ready",
+              portConflict: null,
               health: {
                 state: "unknown",
                 checkedAtUnixMs: null,

@@ -36,6 +36,7 @@ pub struct NativeProcessRuntime {
     // Drop process-tree guard before Child so its PID still anchors the POSIX group.
     process_tree: ManagedProcessTree,
     child: tokio::sync::Mutex<Child>,
+    ports: Mutex<Option<super::ports::PortReservation>>,
     info: Mutex<RuntimeInfo>,
     output: tokio::sync::Mutex<mpsc::Receiver<ProcessOutput>>,
     output_readers: tokio::sync::Mutex<Vec<JoinHandle<Result<(), AdapterError>>>>,
@@ -48,6 +49,8 @@ pub struct PreparedProcess {
     command: Command,
     service_id: ServiceId,
     health: Option<super::health::HealthProbeRunner>,
+    ports: super::ports::PortReservation,
+    endpoints: Vec<crate::domain::ServiceEndpoint>,
 }
 
 impl AdapterRuntime for NativeProcessRuntime {
@@ -93,6 +96,10 @@ impl AdapterRuntime for NativeProcessRuntime {
                     false,
                 )
             })?;
+        self.ports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let readers = std::mem::take(&mut *self.output_readers.lock().await);
         let mut read_error = None;
         for reader in readers {
@@ -160,11 +167,21 @@ impl ServiceAdapter for NativeProcessAdapter {
                 .cloned()
                 .map(|check| super::health::HealthProbeRunner::new(check, service.id()))
                 .transpose()?,
+            ports: super::ports::PortReservation::acquire(service.ports(), service.id())?,
+            endpoints: service
+                .ports()
+                .iter()
+                .map(|port| crate::domain::ServiceEndpoint {
+                    host: port.host.to_string(),
+                    port: port.port,
+                })
+                .collect(),
         })
     }
 
     async fn start(&self, mut prepared: Self::Prepared) -> Result<Self::Runtime, AdapterError> {
         let service_id = prepared.service_id;
+        prepared.ports.release_sockets();
         let mut child = prepared.command.spawn().map_err(|error| {
             AdapterError::new(
                 service_id.clone(),
@@ -252,10 +269,11 @@ impl ServiceAdapter for NativeProcessAdapter {
             health: prepared.health,
             child: tokio::sync::Mutex::new(child),
             process_tree,
+            ports: Mutex::new(Some(prepared.ports)),
             info: Mutex::new(RuntimeInfo {
                 process_id,
                 process_identity: Some(process_identity),
-                endpoints: Vec::new(),
+                endpoints: prepared.endpoints,
                 exit_code: None,
             }),
             output: tokio::sync::Mutex::new(output_receiver),
@@ -322,6 +340,11 @@ impl ServiceAdapter for NativeProcessAdapter {
                 )
             })?;
         runtime.alive.store(false, Ordering::SeqCst);
+        runtime
+            .ports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         set_exit_code(&runtime.info, status.code());
         Ok(())
     }
@@ -1247,12 +1270,27 @@ mod tests {
                 std::process::exit(17);
             }
             if std::env::var_os("DEVDECK_PROCESS_TEST_HOLD").is_some() {
+                let listener = if let Ok(address) = std::env::var("DEVDECK_PROCESS_TEST_LISTEN") {
+                    let delay = std::env::var("DEVDECK_PROCESS_TEST_LISTEN_DELAY_MS")
+                        .ok()
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    Some(
+                        tokio::net::TcpListener::bind(address)
+                            .await
+                            .expect("test service should bind its declared port"),
+                    )
+                } else {
+                    None
+                };
                 let hold_duration = std::env::var("DEVDECK_PROCESS_TEST_HOLD_MS")
                     .ok()
                     .and_then(|value| value.parse::<u64>().ok())
                     .map(Duration::from_millis)
                     .unwrap_or(Duration::from_secs(30));
                 tokio::time::sleep(hold_duration).await;
+                drop(listener);
             }
         }
     }

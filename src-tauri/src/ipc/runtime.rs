@@ -173,7 +173,7 @@ pub(crate) fn desktop_options()
     crate::application::StartOptions::new(
         4,
         Duration::from_secs(30),
-        crate::application::DependencyReadiness::ProcessRunning,
+        crate::application::DependencyReadiness::Configured,
     )?
     .with_shutdown_timeout(Duration::from_secs(10))
 }

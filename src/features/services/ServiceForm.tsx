@@ -17,6 +17,7 @@ import type {
 import { projectErrorMessage } from "../projects/projectErrors";
 import { EnvironmentEditor } from "./EnvironmentEditor";
 import { HealthCheckFields } from "./HealthCheckFields";
+import { StartupFields } from "./StartupFields";
 import {
   serviceDraft,
   serviceFormValues,
@@ -301,6 +302,15 @@ export function ServiceForm({
           errors={errors}
           disabled={pending}
           onChange={(environment) => change({ environment })}
+        />
+        <StartupFields
+          readiness={values.readinessPolicy}
+          ports={values.ports}
+          healthConfigured={values.health.type !== "none"}
+          errors={errors}
+          disabled={pending}
+          onReadinessChange={(readinessPolicy) => change({ readinessPolicy })}
+          onPortsChange={(ports) => change({ ports })}
         />
       </form>
     </Dialog>

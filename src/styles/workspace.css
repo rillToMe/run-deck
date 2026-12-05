@@ -663,3 +663,7 @@
   margin-top: var(--space-3);
   color: var(--danger);
 }
+.service-readiness {
+  margin-top: var(--space-1);
+  font-size: var(--text-xs);
+}

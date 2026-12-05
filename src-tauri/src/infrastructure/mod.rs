@@ -1,6 +1,7 @@
 mod configuration;
 mod health;
 mod native_process;
+mod ports;
 mod process_logs;
 mod process_tree;
 mod sqlite;

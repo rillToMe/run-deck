@@ -27,6 +27,7 @@ use crate::domain::{
 #[derive(Clone, Copy, Debug)]
 pub enum DependencyReadiness {
     ProcessRunning,
+    Configured,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -96,6 +97,11 @@ pub enum ServiceStartFailure {
         service_id: ServiceId,
         dependency_id: ServiceId,
         state: ProcessState,
+    },
+    #[error("Service {service_id:?} requires ready dependency {dependency_id:?}")]
+    DependencyNotReady {
+        service_id: ServiceId,
+        dependency_id: ServiceId,
     },
     #[error("Service {service_id:?} left Running during startup: {state:?}")]
     ExitedDuringStartup {
@@ -551,7 +557,8 @@ impl<A: ServiceAdapter + 'static> ProjectOrchestrator<A> {
                     }
                 }
                 Ok((index, Err(error))) => {
-                    if let ServiceStartFailure::DependencyNotRunning { dependency_id, .. } = &error
+                    if let ServiceStartFailure::DependencyNotRunning { dependency_id, .. }
+                    | ServiceStartFailure::DependencyNotReady { dependency_id, .. } = &error
                     {
                         if let Some(service) = self.services.get(&plan[index].id) {
                             service.recovery.lock().await.status.blocked_by =
@@ -690,17 +697,24 @@ async fn start_service<A: ServiceAdapter + 'static>(
             source: LifecycleError::Cancelled,
         });
     }
-    for (dependency_id, dependency) in dependencies {
+    for (dependency_id, dependency) in &dependencies {
         let state = dependency.state().await;
-        match options.dependency_readiness {
-            DependencyReadiness::ProcessRunning if state != ProcessState::Running => {
-                return Err(ServiceStartFailure::DependencyNotRunning {
-                    service_id,
-                    dependency_id,
-                    state,
-                });
-            }
-            DependencyReadiness::ProcessRunning => {}
+        if state != ProcessState::Running {
+            return Err(ServiceStartFailure::DependencyNotRunning {
+                service_id,
+                dependency_id: dependency_id.clone(),
+                state,
+            });
+        }
+        if matches!(
+            options.dependency_readiness,
+            DependencyReadiness::Configured
+        ) && !dependency.dependency_ready()
+        {
+            return Err(ServiceStartFailure::DependencyNotReady {
+                service_id,
+                dependency_id: dependency_id.clone(),
+            });
         }
     }
     let (identity, already_running) = lifecycle
@@ -717,6 +731,18 @@ async fn start_service<A: ServiceAdapter + 'static>(
     let state = lifecycle.state().await;
     if state != ProcessState::Running {
         return Err(ServiceStartFailure::ExitedDuringStartup { service_id, state });
+    }
+    for (dependency_id, dependency) in dependencies {
+        if matches!(
+            options.dependency_readiness,
+            DependencyReadiness::Configured
+        ) && !dependency.dependency_ready()
+        {
+            return Err(ServiceStartFailure::DependencyNotReady {
+                service_id,
+                dependency_id,
+            });
+        }
     }
     Ok(ServiceStart {
         service_id,

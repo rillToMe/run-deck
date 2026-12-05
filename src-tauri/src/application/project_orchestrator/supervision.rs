@@ -283,7 +283,11 @@ impl<A: ServiceAdapter + 'static> Supervisor<A> {
         if let Some(dependencies) = self.graph.dependencies(service_id) {
             for dependency_id in dependencies {
                 if let Some(dependency) = self.services.get(dependency_id)
-                    && dependency.lifecycle.state().await != ProcessState::Running
+                    && (dependency.lifecycle.state().await != ProcessState::Running
+                        || (matches!(
+                            options.dependency_readiness,
+                            DependencyReadiness::Configured
+                        ) && !dependency.lifecycle.dependency_ready()))
                 {
                     let result = service
                         .lifecycle

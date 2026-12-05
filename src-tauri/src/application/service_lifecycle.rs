@@ -16,6 +16,7 @@ use tokio::{
 };
 
 mod health;
+mod readiness;
 
 use crate::domain::{
     AdapterError, AdapterErrorKind, AdapterOperation, AdapterRuntime, ProcessExit, ProcessIdentity,
@@ -147,6 +148,7 @@ struct LifecycleStatus<R> {
 
 pub(crate) struct LifecycleSnapshot {
     pub health: crate::domain::HealthSnapshot,
+    pub readiness: crate::domain::ReadinessState,
     pub state: ProcessState,
     pub identity: Option<ProcessIdentity>,
     pub last_exit: Option<ProcessExit>,
@@ -191,6 +193,20 @@ impl<R> Drop for LifecycleTransition<'_, R> {
 }
 
 impl<R> LifecycleStatus<R> {
+    fn readiness(&self, policy: crate::domain::ReadinessPolicy) -> crate::domain::ReadinessState {
+        let readiness = policy.evaluate(self.state, &self.health);
+        if readiness == crate::domain::ReadinessState::Waiting
+            && self
+                .last_error
+                .as_ref()
+                .is_some_and(|error| error.kind == AdapterErrorKind::ReadinessTimeout)
+        {
+            crate::domain::ReadinessState::NotReady
+        } else {
+            readiness
+        }
+    }
+
     fn changed(&self) {
         self.notifications.notify_one();
         self.changes
@@ -391,12 +407,14 @@ impl<A: ServiceAdapter + 'static> ServiceLifecycle<A> {
         }
         let state = self.status().state;
         if state == ProcessState::Running {
-            return self
+            let identity = self
                 .status()
                 .identity
                 .clone()
-                .map(|identity| (identity, true))
-                .ok_or(LifecycleError::ProcessIdentityUnavailable);
+                .ok_or(LifecycleError::ProcessIdentityUnavailable)?;
+            self.wait_for_readiness(&identity, deadline, cancellation)
+                .await?;
+            return Ok((identity, true));
         }
         if state == ProcessState::Failed {
             {
@@ -611,19 +629,24 @@ impl<A: ServiceAdapter + 'static> ServiceLifecycle<A> {
             }
         });
         *capture = Some(output_task);
+        drop(capture);
 
         let monitor = self.monitor_exit(generation, identity.clone(), runtime);
-        let mut status = self.status();
-        if status.generation == generation
-            && status.identity.as_ref() == Some(&identity)
-            && status.state == ProcessState::Running
         {
-            status.monitor = Some(monitor);
-        } else {
-            monitor.abort();
+            let mut status = self.status();
+            if status.generation == generation
+                && status.identity.as_ref() == Some(&identity)
+                && status.state == ProcessState::Running
+            {
+                status.monitor = Some(monitor);
+            } else {
+                monitor.abort();
+            }
         }
 
         transition.completed = true;
+        self.wait_for_readiness(&identity, deadline, cancellation)
+            .await?;
         Ok(identity)
     }
 
@@ -796,6 +819,7 @@ impl<A: ServiceAdapter + 'static> ServiceLifecycle<A> {
         let status = self.status();
         LifecycleSnapshot {
             health: status.health.clone(),
+            readiness: status.readiness(self.service.readiness_policy()),
             state: status.state,
             identity: status.identity.clone(),
             last_exit: status.last_exit.clone(),

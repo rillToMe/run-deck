@@ -2,6 +2,14 @@ use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DomainError {
+    #[error(
+        "Declared TCP ports must be distinct local IP addresses and nonzero ports, with at most 32 entries"
+    )]
+    InvalidListenPorts,
+    #[error("Health-check readiness requires a configured health check")]
+    MissingReadinessCheck,
+    #[error("Readiness policy is invalid")]
+    InvalidReadinessPolicy,
     #[error("Health check configuration is invalid")]
     InvalidHealthCheck,
     #[error("{0} must not be empty")]

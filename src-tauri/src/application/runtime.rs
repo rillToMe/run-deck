@@ -164,7 +164,11 @@ impl<A: ServiceAdapter + 'static> RuntimeController<A> {
                 health: crate::domain::HealthSnapshot::default(),
                 service_id: service.id().clone(),
                 state: ProcessState::Stopped,
-                readiness: "not_checked",
+                readiness: service.readiness_policy().evaluate(
+                    ProcessState::Stopped,
+                    &crate::domain::HealthSnapshot::default(),
+                ),
+                port_conflict: None,
                 process_id: None,
                 last_exit: None,
                 last_error: None,
@@ -219,7 +223,12 @@ impl<A: ServiceAdapter + 'static> RuntimeController<A> {
                 health: snapshot.health,
                 service_id: service.id().clone(),
                 state: snapshot.state,
-                readiness: "not_checked",
+                readiness: snapshot.readiness,
+                port_conflict: snapshot
+                    .last_error
+                    .as_ref()
+                    .filter(|error| error.kind == crate::domain::AdapterErrorKind::PortConflict)
+                    .and_then(|error| error.port.clone()),
                 process_id: if matches!(
                     snapshot.state,
                     ProcessState::Running | ProcessState::Stopping

@@ -5,7 +5,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{DependencyGraph, DomainError, HealthCheck};
+use super::{DependencyGraph, DomainError, HealthCheck, ListenPort, ReadinessPolicy};
 
 macro_rules! identifier_type {
     ($type_name:ident, $label:literal) => {
@@ -129,6 +129,8 @@ pub struct Service {
     enabled: bool,
     dependencies: Vec<ServiceId>,
     health_check: Option<HealthCheck>,
+    ports: Vec<ListenPort>,
+    readiness_policy: ReadinessPolicy,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -145,6 +147,10 @@ struct ServiceData {
     dependencies: Vec<ServiceId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     health_check: Option<HealthCheck>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ports: Vec<ListenPort>,
+    #[serde(default, skip_serializing_if = "ReadinessPolicy::is_not_checked")]
+    readiness_policy: ReadinessPolicy,
 }
 
 impl Service {
@@ -169,12 +175,27 @@ impl Service {
             enabled,
             dependencies,
             health_check: None,
+            ports: Vec::new(),
+            readiness_policy: ReadinessPolicy::NotChecked,
         };
         service.validate()?;
         Ok(service)
     }
 
     pub fn validate(&self) -> Result<(), DomainError> {
+        if self.ports.len() > 32
+            || self.ports.iter().any(|port| port.port == 0)
+            || self
+                .ports
+                .iter()
+                .enumerate()
+                .any(|(index, port)| self.ports[..index].iter().any(|other| port.overlaps(other)))
+        {
+            return Err(DomainError::InvalidListenPorts);
+        }
+        if self.readiness_policy == ReadinessPolicy::HealthCheck && self.health_check.is_none() {
+            return Err(DomainError::MissingReadinessCheck);
+        }
         if let Some(check) = &self.health_check {
             check.validate()?;
         }
@@ -254,6 +275,25 @@ impl Service {
         self.validate()?;
         Ok(self)
     }
+
+    pub fn ports(&self) -> &[ListenPort] {
+        &self.ports
+    }
+
+    pub fn readiness_policy(&self) -> ReadinessPolicy {
+        self.readiness_policy
+    }
+
+    pub fn with_startup_policy(
+        mut self,
+        ports: Vec<ListenPort>,
+        readiness: ReadinessPolicy,
+    ) -> Result<Self, DomainError> {
+        self.ports = ports;
+        self.readiness_policy = readiness;
+        self.validate()?;
+        Ok(self)
+    }
 }
 
 impl TryFrom<ServiceData> for Service {
@@ -270,7 +310,8 @@ impl TryFrom<ServiceData> for Service {
             value.enabled,
             value.dependencies,
         )?
-        .with_health_check(value.health_check)
+        .with_health_check(value.health_check)?
+        .with_startup_policy(value.ports, value.readiness_policy)
     }
 }
 
@@ -286,6 +327,8 @@ impl From<Service> for ServiceData {
             enabled: value.enabled,
             dependencies: value.dependencies,
             health_check: value.health_check,
+            ports: value.ports,
+            readiness_policy: value.readiness_policy,
         }
     }
 }
