@@ -6,11 +6,13 @@ use tokio::{
 };
 
 use super::{
-    ProcessLogStore, redact_content, rotated_path, sanitize_terminal_controls, truncate_utf8,
+    ProcessLogStore, redact_content, redaction::Redactor, rotated_path, sanitize_terminal_controls,
+    terminal::MAX_ENTRY_STYLES, truncate_utf8,
 };
 use crate::{
     application::{
-        MAX_LOG_CONTENT_BYTES, MAX_LOG_ENTRIES, PersistedLogEvent, ProcessLogReader,
+        LogStyleRange, MAX_LOG_CONTENT_BYTES, MAX_LOG_ENTRIES, MAX_LOG_ENTRY_DISPLAY_BYTES,
+        MAX_LOG_ENTRY_LINES, MAX_LOG_STYLE_RANGES, PersistedLogEvent, ProcessLogReader,
         ServiceLogError, ServiceLogSnapshot,
     },
     domain::{ProjectId, Service},
@@ -48,6 +50,8 @@ impl ProcessLogReader for ProcessLogStore {
         let path = self.path_for(project_id, service);
         let mut read_budget = MAX_READ_BYTES;
         let mut content_bytes = 0;
+        let mut style_count = 0;
+        let mut ids = std::collections::HashSet::new();
         'files: for index in 0..self.config.max_files.min(MAX_READ_FILES) {
             let path = if index == 0 {
                 path.clone()
@@ -90,6 +94,11 @@ impl ProcessLogReader for ProcessLogStore {
                 };
                 if event.project_id != project_id.as_str()
                     || event.service_id != service.id().as_str()
+                    || event.event_id.is_empty()
+                    || event.event_id.len() > 128
+                    || !event.event_id.is_ascii()
+                    || event.event_id.bytes().any(|byte| byte.is_ascii_control())
+                    || !ids.insert(event.event_id.clone())
                 {
                     snapshot.skipped_entries += 1;
                     continue;
@@ -98,14 +107,31 @@ impl ProcessLogReader for ProcessLogStore {
                     snapshot.limited = true;
                     break 'files;
                 }
+                let previous = event.content.clone();
                 let (sanitized, controls_removed) = sanitize_terminal_controls(&event.content);
                 event.content = redact_content(&sanitized, service);
                 event.redacted |= event.content != sanitized;
                 event.ansi_sequences_removed |= controls_removed;
                 event.truncated |= truncate_utf8(
                     &mut event.content,
-                    self.config.max_entry_bytes.min(MAX_LOG_CONTENT_BYTES),
+                    self.config.max_entry_bytes.min(MAX_LOG_ENTRY_DISPLAY_BYTES),
                 );
+                if let Some((boundary, _)) = event
+                    .content
+                    .match_indices('\n')
+                    .nth(MAX_LOG_ENTRY_LINES - 1)
+                    && boundary + 1 < event.content.len()
+                {
+                    event.content.truncate(boundary + 1);
+                    event.truncated = true;
+                }
+                if previous != event.content
+                    || !valid_styles(&event.content, &event.ansi_styles)
+                    || style_count + event.ansi_styles.len() > MAX_LOG_STYLE_RANGES
+                {
+                    event.ansi_styles.clear();
+                }
+                style_count += event.ansi_styles.len();
                 event.stored_byte_length = event.content.len();
                 if content_bytes + event.content.len() > MAX_LOG_CONTENT_BYTES {
                     snapshot.limited = true;
@@ -120,8 +146,66 @@ impl ProcessLogReader for ProcessLogStore {
             }
         }
         snapshot.entries.reverse();
+        for stream in [
+            crate::domain::OutputStream::Stdout,
+            crate::domain::OutputStream::Stderr,
+        ] {
+            let combined: String = snapshot
+                .entries
+                .iter()
+                .filter(|entry| entry.stream == stream)
+                .map(|entry| entry.content.as_str())
+                .collect();
+            let mut text = super::terminal::NormalizedText {
+                content: combined.clone(),
+                ..Default::default()
+            };
+            Redactor::default().redact(&mut text, service);
+            if text.content != combined {
+                for entry in snapshot
+                    .entries
+                    .iter_mut()
+                    .filter(|entry| entry.stream == stream)
+                {
+                    entry.content =
+                        "[REDACTED: sensitive output crossed saved entry boundaries]\n".to_owned();
+                    entry.stored_byte_length = entry.content.len();
+                    entry.redacted = true;
+                    entry.ansi_styles.clear();
+                }
+            }
+        }
         Ok(snapshot)
     }
+}
+
+fn valid_styles(content: &str, styles: &[LogStyleRange]) -> bool {
+    if styles.is_empty() {
+        return true;
+    }
+    if styles.len() > MAX_ENTRY_STYLES {
+        return false;
+    }
+    let mut boundaries = std::collections::HashSet::new();
+    let mut length = 0;
+    boundaries.insert(0);
+    for character in content.chars() {
+        length += character.len_utf16();
+        boundaries.insert(length);
+    }
+    let mut end = 0;
+    for range in styles {
+        if range.start < end
+            || range.start >= range.end
+            || !boundaries.contains(&range.start)
+            || !boundaries.contains(&range.end)
+            || range.style.foreground.is_some_and(|color| color > 15)
+        {
+            return false;
+        }
+        end = range.end;
+    }
+    true
 }
 
 fn read_error(error: std::io::Error) -> ServiceLogError {

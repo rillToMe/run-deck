@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import { Copy, RefreshCw, TerminalSquare } from "lucide-react";
 import {
   Button,
@@ -11,21 +18,31 @@ import {
 import type { ProjectDraft, ServiceDraft } from "../../services/tauri";
 import { copyLogText } from "../../services/logs";
 import { useServiceLogs } from "./useServiceLogs";
-import { logText, logTimestamp, visibleLogs } from "./logPresentation";
+import { logText, visibleLogs } from "./logPresentation";
+import { LogEntryView } from "./LogEntryView";
 import "./logs.css";
 
 export function LogsView({
   project,
   selectedId,
   onSelect,
+  returnFocusRef,
 }: {
   project: ProjectDraft;
   selectedId: string | null;
   onSelect: (id: string) => void;
+  returnFocusRef: RefObject<HTMLElement | null>;
 }) {
+  const focused = useRef(false);
   const service =
     project.services.find((service) => service.id === selectedId) ??
     project.services[0];
+  useLayoutEffect(() => {
+    return () => {
+      if (focused.current)
+        returnFocusRef.current?.focus({ preventScroll: true });
+    };
+  }, [project.id, Boolean(service), returnFocusRef]);
   if (!service)
     return (
       <EmptyState
@@ -35,35 +52,40 @@ export function LogsView({
       />
     );
   return (
-    <section className="logs-view" aria-label="Service logs">
-      <SelectField
-        label="Log service"
-        value={service.id}
-        onChange={(event) => onSelect(event.currentTarget.value)}
-      >
-        {project.services.map((service) => (
-          <option key={service.id} value={service.id}>
-            {service.name}
-          </option>
-        ))}
-      </SelectField>
+    <section
+      className="logs-view"
+      aria-label="Service logs"
+      onFocusCapture={() => {
+        focused.current = true;
+      }}
+      onBlurCapture={(event) => {
+        if (
+          event.relatedTarget instanceof Node &&
+          !event.currentTarget.contains(event.relatedTarget)
+        )
+          focused.current = false;
+      }}
+    >
       <ServiceLogs
-        key={`${project.id}:${service.id}`}
-        projectId={project.id}
+        key={project.id}
+        project={project}
         service={service}
+        onSelect={onSelect}
       />
     </section>
   );
 }
 
 function ServiceLogs({
-  projectId,
+  project,
   service,
+  onSelect,
 }: {
-  projectId: string;
+  project: ProjectDraft;
   service: ServiceDraft;
+  onSelect: (id: string) => void;
 }) {
-  const logs = useServiceLogs(projectId, service.id);
+  const logs = useServiceLogs(project.id, service.id);
   const [stream, setStream] = useState("all");
   const [search, setSearch] = useState("");
   const [autoScroll, setAutoScroll] = useState(true);
@@ -73,9 +95,13 @@ function ServiceLogs({
     "idle" | "pending" | "done" | "error"
   >("idle");
   const consoleRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   const copyRevision = useRef(0);
   const entries = logs.snapshot?.entries ?? [];
-  const visible = visibleLogs(entries, stream, search, hidden);
+  const visible = useMemo(
+    () => visibleLogs(entries, stream, search, hidden),
+    [entries, stream, search, hidden],
+  );
   const lastId = visible[visible.length - 1]?.eventId;
   useEffect(() => {
     if (autoScroll && consoleRef.current)
@@ -88,6 +114,28 @@ function ServiceLogs({
       copyRevision.current += 1;
     };
   }, [stream, search, hidden, lastId]);
+  useEffect(() => {
+    setStream("all");
+    setSearch("");
+    setHidden(new Set());
+    setAutoScroll(true);
+    setCopyState("idle");
+    copyRevision.current += 1;
+  }, [service.id]);
+  useEffect(() => {
+    function selectionChanged() {
+      const selection = window.getSelection();
+      if (
+        selection &&
+        !selection.isCollapsed &&
+        consoleRef.current?.contains(selection.anchorNode)
+      )
+        setAutoScroll(false);
+    }
+    document.addEventListener("selectionchange", selectionChanged);
+    return () =>
+      document.removeEventListener("selectionchange", selectionChanged);
+  }, []);
 
   async function copy() {
     const revision = copyRevision.current;
@@ -101,8 +149,38 @@ function ServiceLogs({
   }
 
   return (
-    <>
+    <div
+      className="log-session"
+      onKeyDown={(event) => {
+        if (
+          (event.ctrlKey || event.metaKey) &&
+          !event.altKey &&
+          event.key.toLowerCase() === "f"
+        ) {
+          event.preventDefault();
+          searchRef.current?.focus();
+        } else if (
+          event.key === "Escape" &&
+          event.target === searchRef.current
+        ) {
+          event.preventDefault();
+          setSearch("");
+          consoleRef.current?.focus({ preventScroll: true });
+        }
+      }}
+    >
       <div className="logs-filters">
+        <SelectField
+          label="Log service"
+          value={service.id}
+          onChange={(event) => onSelect(event.currentTarget.value)}
+        >
+          {project.services.map((service) => (
+            <option key={service.id} value={service.id}>
+              {service.name}
+            </option>
+          ))}
+        </SelectField>
         <SelectField
           label="Log stream"
           value={stream}
@@ -113,6 +191,8 @@ function ServiceLogs({
           <option value="stderr">stderr</option>
         </SelectField>
         <TextField
+          ref={searchRef}
+          aria-keyshortcuts="Control+f Meta+f"
           label="Search logs"
           type="search"
           value={search}
@@ -152,13 +232,20 @@ function ServiceLogs({
           <Button
             size="small"
             disabled={entries.length === 0}
-            onClick={() =>
-              setHidden(new Set(entries.map((entry) => entry.eventId)))
-            }
+            onClick={() => {
+              setHidden(new Set(entries.map((entry) => entry.eventId)));
+              consoleRef.current?.focus({ preventScroll: true });
+            }}
           >
             Clear view
           </Button>
-          <Button size="small" disabled={logs.loading} onClick={logs.refresh}>
+          <Button
+            size="small"
+            aria-disabled={logs.loading}
+            onClick={() => {
+              if (!logs.loading) logs.refresh();
+            }}
+          >
             <RefreshCw aria-hidden="true" />
             Refresh logs
           </Button>
@@ -200,10 +287,34 @@ function ServiceLogs({
         ref={consoleRef}
         className="log-console"
         data-wrap={wrap}
+        data-follow={autoScroll}
         role="region"
         aria-label={`${service.name} log output`}
         tabIndex={0}
         aria-busy={logs.loading && !logs.snapshot}
+        onKeyDown={(event) => {
+          const element = event.currentTarget;
+          const scrolling = [
+            "Home",
+            "End",
+            "PageUp",
+            "PageDown",
+            "ArrowUp",
+            "ArrowDown",
+          ].includes(event.key);
+          if (!scrolling || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          setAutoScroll(
+            (event.ctrlKey || event.metaKey) && event.key === "End",
+          );
+          if (event.key === "Home") element.scrollTop = 0;
+          else if (event.key === "End")
+            element.scrollTop = element.scrollHeight;
+          else
+            element.scrollTop +=
+              (event.key === "ArrowUp" || event.key === "PageUp" ? -1 : 1) *
+              (event.key.startsWith("Page") ? element.clientHeight : 24);
+        }}
         onScroll={(event) => {
           const element = event.currentTarget;
           if (
@@ -214,18 +325,7 @@ function ServiceLogs({
         }}
       >
         {visible.map((entry) => (
-          <div
-            className="log-entry"
-            key={entry.eventId}
-            data-stream={entry.stream}
-          >
-            <div className="log-entry-meta">
-              <time>{logTimestamp(entry.timestampUnixMs)}</time>
-              <span className="log-stream">{entry.stream}</span>
-              {entry.truncated && <span>truncated</span>}
-            </div>
-            <pre>{entry.content}</pre>
-          </div>
+          <LogEntryView key={entry.eventId} entry={entry} />
         ))}
         {visible.length === 0 && (
           <p className="log-empty">
@@ -245,6 +345,10 @@ function ServiceLogs({
         Read-only output. Select text to copy an excerpt. Clear view keeps saved
         logs.
       </p>
+      <p className="workspace-help">
+        Ctrl/Cmd+F searches loaded output. Escape returns to output.
+        Ctrl/Cmd+End follows latest output.
+      </p>
       {logs.snapshot?.limited && (
         <p className="workspace-help">
           Showing recent output only, up to 500 entries and 512 KiB. Search and
@@ -259,6 +363,6 @@ function ServiceLogs({
           {logs.snapshot?.skippedEntries} invalid entries were skipped.
         </Message>
       )}
-    </>
+    </div>
   );
 }

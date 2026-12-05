@@ -1075,6 +1075,24 @@ mod tests {
                             .write_all(b"stderr marker\n")
                             .expect("stderr should be writable");
                     }
+                    "ansi-split" => {
+                        for part in [
+                            b"\x1b[3".as_slice(),
+                            b"1;1mnative styled\x1b[0m\nAPI_TO".as_slice(),
+                            b"KEN=private-native-value\n".as_slice(),
+                            b"\x1b]52;c;private-clipboard\x07safe after control\nlast partial"
+                                .as_slice(),
+                        ] {
+                            std::io::stdout()
+                                .write_all(part)
+                                .expect("stdout should be writable");
+                            std::io::stdout().flush().expect("stdout should flush");
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        std::io::stderr()
+                            .write_all(b"plain stderr\n")
+                            .expect("stderr should be writable");
+                    }
                     "large" => {
                         let chunk = vec![b'x'; OUTPUT_READ_BUFFER_SIZE];
                         for _ in 0..512 {

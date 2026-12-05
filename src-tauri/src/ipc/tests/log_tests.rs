@@ -150,3 +150,137 @@ fn persisted_native_output_triggers_bounded_metadata_notifications_and_can_be_re
         tokio::fs::remove_dir_all(directory).await.expect("cleanup");
     });
 }
+
+#[test]
+fn native_split_ansi_and_credentials_are_normalized_and_eof_output_is_persisted() {
+    let directory =
+        std::env::temp_dir().join(format!("devdeck-native-normalized-{}", std::process::id()));
+    let logs = Arc::new(ProcessLogStore::new(ProcessLogStoreConfig::new(&directory)));
+    let fixture = Fixture::with_logs(logs);
+    let mut project = super::runtime_tests::native_project();
+    project["services"][0]["environment"]["DEVDECK_PROCESS_TEST_OUTPUT"] =
+        json!({ "type": "literal", "value": "ansi-split" });
+    fixture
+        .invoke("create_project", json!({ "project": project }))
+        .expect("create project");
+    fixture
+        .invoke(
+            "control_project",
+            json!({ "projectId": "project-1", "action": "run_all" }),
+        )
+        .expect("start");
+    tauri::async_runtime::block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let response = fixture
+                    .invoke(
+                        "get_service_logs",
+                        json!({ "projectId": "project-1", "serviceId": "api" }),
+                    )
+                    .expect("read");
+                if response.to_string().contains("plain stderr") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("native output should arrive");
+    });
+    fixture
+        .invoke(
+            "control_project",
+            json!({ "projectId": "project-1", "action": "stop_all" }),
+        )
+        .expect("stop");
+    let controller = fixture
+        ._app
+        .state::<Arc<super::super::runtime::DesktopRuntime>>()
+        .inner()
+        .clone();
+    tauri::async_runtime::block_on(async {
+        assert!(controller.shutdown().await);
+    });
+    let response = fixture
+        .invoke(
+            "get_service_logs",
+            json!({ "projectId": "project-1", "serviceId": "api" }),
+        )
+        .expect("read final output");
+    let serialized = response.to_string();
+    assert!(serialized.contains("native styled"));
+    assert!(serialized.contains("ansiStyles"));
+    assert!(serialized.contains("last partial"));
+    assert!(!serialized.contains("private-native-value"));
+    assert!(!serialized.contains("private-clipboard"));
+    assert!(!serialized.contains("\\u001b"));
+    tauri::async_runtime::block_on(tokio::fs::remove_dir_all(directory)).expect("cleanup");
+}
+
+#[test]
+fn large_native_output_drains_with_bounded_saved_and_displayed_content() {
+    let directory = std::env::temp_dir().join(format!(
+        "devdeck-native-log-pressure-{}",
+        std::process::id()
+    ));
+    let logs = Arc::new(ProcessLogStore::new(ProcessLogStoreConfig::new(&directory)));
+    let fixture = Fixture::with_logs(logs.clone());
+    let mut project = super::runtime_tests::native_project();
+    project["services"][0]["environment"]["DEVDECK_PROCESS_TEST_OUTPUT"] =
+        json!({ "type": "literal", "value": "large" });
+    project["services"][0]["environment"]["DEVDECK_PROCESS_TEST_HOLD_MS"] =
+        json!({ "type": "literal", "value": "50" });
+    fixture
+        .invoke("create_project", json!({ "project": project }))
+        .expect("create project");
+    fixture
+        .invoke(
+            "control_project",
+            json!({ "projectId": "project-1", "action": "run_all" }),
+        )
+        .expect("start");
+    let controller = fixture
+        ._app
+        .state::<Arc<super::super::runtime::DesktopRuntime>>()
+        .inner()
+        .clone();
+    tauri::async_runtime::block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let response = fixture
+                    .invoke("get_project_runtime", json!({ "projectId": "project-1" }))
+                    .expect("state");
+                if response["services"][0]["state"] == "stopped" {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("large output must not block process exit");
+        assert!(controller.shutdown().await);
+    });
+    let response = fixture
+        .invoke(
+            "get_service_logs",
+            json!({ "projectId": "project-1", "serviceId": "api" }),
+        )
+        .expect("read bounded logs");
+    let entries = response["entries"].as_array().expect("entries");
+    assert!(entries.len() <= crate::application::MAX_LOG_ENTRIES);
+    assert!(entries.iter().any(|entry| entry["truncated"] == true));
+    assert!(
+        entries
+            .iter()
+            .map(|entry| entry["content"].as_str().expect("text").len())
+            .sum::<usize>()
+            <= crate::application::MAX_LOG_CONTENT_BYTES
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry["content"].as_str().expect("text").len()
+                <= crate::application::MAX_LOG_ENTRY_DISPLAY_BYTES)
+    );
+    tauri::async_runtime::block_on(tokio::fs::remove_dir_all(directory)).expect("cleanup");
+}

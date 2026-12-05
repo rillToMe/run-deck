@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   getServiceLogs,
+  sameLogEntry,
   subscribeLogChanges,
   type ServiceLogSnapshot,
 } from "../../services/logs";
@@ -43,6 +44,15 @@ export function useServiceLogs(projectId: string, serviceId: string) {
             throw new Error("Invalid log response");
           }
           if (!current || BigInt(value.revision) >= BigInt(current.revision)) {
+            const previous = new Map(
+              current?.entries.map((entry) => [entry.eventId, entry]),
+            );
+            value.entries = value.entries.map((entry) => {
+              const existing = previous.get(entry.eventId);
+              return existing && sameLogEntry(existing, entry)
+                ? existing
+                : entry;
+            });
             current = value;
             setSnapshot(value);
             setError(null);

@@ -6,8 +6,9 @@ mod runtime;
 mod service_lifecycle;
 
 pub use logs::{
-    MAX_LOG_CONTENT_BYTES, MAX_LOG_ENTRIES, PersistedLogEvent, ProcessLogReader, ServiceLogError,
-    ServiceLogSnapshot, get_service_logs,
+    LogStyle, LogStyleRange, MAX_LOG_CONTENT_BYTES, MAX_LOG_ENTRIES, MAX_LOG_ENTRY_DISPLAY_BYTES,
+    MAX_LOG_ENTRY_LINES, MAX_LOG_STYLE_RANGES, PersistedLogEvent, ProcessLogReader,
+    ServiceLogError, ServiceLogSnapshot, get_service_logs,
 };
 pub use runtime::{ProjectRuntimeStatus, RuntimeAction, RuntimeControlError, RuntimeController};
 
@@ -22,5 +23,5 @@ pub use projects::{
     select_project, update_project, validate_project,
 };
 pub use service_lifecycle::{
-    CancellationToken, LifecycleError, ProcessOutputSink, ServiceLifecycle,
+    CancellationToken, LifecycleError, ProcessOutputCapture, ProcessOutputSink, ServiceLifecycle,
 };

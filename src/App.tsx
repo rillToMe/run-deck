@@ -101,6 +101,7 @@ function App() {
           project={project}
           selectedId={selectedServiceId}
           onSelect={setSelectedServiceId}
+          returnFocusRef={heading}
         />
       ) : (
         <ServicesView
@@ -185,7 +186,12 @@ function App() {
           </Tooltip>
         </div>
       </header>
-      <main id="workspace-content" className="workspace-content" tabIndex={-1}>
+      <main
+        id="workspace-content"
+        className="workspace-content"
+        data-view={view}
+        tabIndex={-1}
+      >
         <div className="workspace-page-heading">
           <div>
             <h1 ref={heading} tabIndex={-1}>

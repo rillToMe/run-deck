@@ -7,6 +7,25 @@ use crate::domain::{OutputStream, ProjectId, Service, ServiceId};
 
 pub const MAX_LOG_ENTRIES: usize = 500;
 pub const MAX_LOG_CONTENT_BYTES: usize = 512 * 1024;
+pub const MAX_LOG_ENTRY_DISPLAY_BYTES: usize = 16 * 1024;
+pub const MAX_LOG_ENTRY_LINES: usize = 256;
+pub const MAX_LOG_STYLE_RANGES: usize = 1024;
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LogStyle {
+    pub foreground: Option<u8>,
+    pub bold: bool,
+    pub underline: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LogStyleRange {
+    pub start: usize,
+    pub end: usize,
+    pub style: LogStyle,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -22,6 +41,8 @@ pub struct PersistedLogEvent {
     pub stored_byte_length: usize,
     pub redacted: bool,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ansi_styles: Vec<LogStyleRange>,
 }
 
 #[derive(Debug, Serialize)]

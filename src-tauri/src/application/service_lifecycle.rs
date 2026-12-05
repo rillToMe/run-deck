@@ -21,12 +21,31 @@ use crate::domain::{
 };
 
 pub trait ProcessOutputSink: Send + Sync {
+    fn begin_capture<'a>(
+        &'a self,
+        _project_id: &'a ProjectId,
+        _service: &'a Service,
+    ) -> Option<Box<dyn ProcessOutputCapture + 'a>> {
+        None
+    }
+
     fn persist<'a>(
         &'a self,
         project_id: &'a ProjectId,
         service: &'a Service,
         output: &'a ProcessOutput,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+}
+
+pub trait ProcessOutputCapture: Send {
+    fn output_lost(&mut self, bytes: u64);
+
+    fn persist<'a>(
+        &'a mut self,
+        output: &'a ProcessOutput,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+    fn finish(&mut self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
 }
 
 const LIFECYCLE_OUTPUT_CAPACITY: usize = 128;
@@ -535,18 +554,33 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
         let output_shutdown = self.output_shutdown.clone();
         let mut capture = self.output_task.lock().await;
         let output_task = tokio::spawn(async move {
+            let mut writer = match (&output_sink, &project_id) {
+                (Some(sink), Some(id)) => sink.begin_capture(id, &output_service),
+                _ => None,
+            };
+            let mut observed_loss = 0;
             loop {
                 let output = tokio::select! {
                     biased;
-                    _ = output_shutdown.cancelled() => return,
+                    _ = output_shutdown.cancelled() => break,
                     output = output_runtime.next_output() => output,
                 };
                 let Some(output) = output else {
-                    return;
+                    break;
                 };
-                if let (Some(sink), Some(project_id)) = (&output_sink, &project_id)
-                    && let Err(error) = sink.persist(project_id, &output_service, &output).await
-                {
+                let lost = output_runtime.dropped_output_bytes();
+                let result = if let Some(writer) = writer.as_mut() {
+                    if lost > observed_loss {
+                        writer.output_lost(lost - observed_loss);
+                        observed_loss = lost;
+                    }
+                    writer.persist(&output).await
+                } else if let (Some(sink), Some(id)) = (&output_sink, &project_id) {
+                    sink.persist(id, &output_service, &output).await
+                } else {
+                    Ok(())
+                };
+                if let Err(error) = result {
                     *output_error.lock().await = Some(error);
                 }
                 if let Err(error) = output_sender.try_send(output) {
@@ -556,6 +590,15 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
                     };
                     dropped_forwarded_output_bytes
                         .fetch_add(dropped_output.bytes.len() as u64, Ordering::Relaxed);
+                }
+            }
+            if let Some(writer) = writer.as_mut() {
+                let lost = output_runtime.dropped_output_bytes();
+                if lost > observed_loss {
+                    writer.output_lost(lost - observed_loss);
+                }
+                if let Err(error) = writer.finish().await {
+                    *output_error.lock().await = Some(error);
                 }
             }
         });

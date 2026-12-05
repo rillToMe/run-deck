@@ -154,3 +154,73 @@ async fn oversized_or_partial_file_does_not_expand_the_read_budget() {
     assert_eq!(snapshot.entries, [event]);
     tokio::fs::remove_dir_all(directory).await.expect("cleanup");
 }
+
+#[tokio::test]
+async fn untrusted_styles_and_extreme_lines_fall_back_to_bounded_plain_text() {
+    let directory = temp_directory("read-style-limits");
+    let store = ProcessLogStore::new(ProcessLogStoreConfig::new(&directory));
+    let id = ProjectId::new("project-alpha").expect("valid project");
+    let service = test_service(BTreeMap::new());
+    let mut event = store
+        .append(&id, &service, &output(OutputStream::Stdout, b"safe"))
+        .await
+        .expect("append");
+    event.content = "🙂text".to_owned();
+    event.ansi_styles = vec![crate::application::LogStyleRange {
+        start: 1,
+        end: 4,
+        style: crate::application::LogStyle {
+            foreground: Some(255),
+            bold: false,
+            underline: false,
+        },
+    }];
+    let path = store.path_for(&id, &service);
+    tokio::fs::write(&path, serde_json::to_vec(&event).expect("JSON"))
+        .await
+        .expect("write");
+    let snapshot = store.read_recent(&id, &service).await.expect("read");
+    assert_eq!(snapshot.entries[0].content, "🙂text");
+    assert!(snapshot.entries[0].ansi_styles.is_empty());
+    event.content = "x\n".repeat(300);
+    event.ansi_styles.clear();
+    tokio::fs::write(&path, serde_json::to_vec(&event).expect("JSON"))
+        .await
+        .expect("write");
+    let snapshot = store.read_recent(&id, &service).await.expect("read");
+    assert!(snapshot.entries[0].truncated);
+    assert_eq!(
+        snapshot.entries[0].content.matches('\n').count(),
+        MAX_LOG_ENTRY_LINES
+    );
+    tokio::fs::remove_dir_all(directory).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn legacy_sensitive_values_split_between_entries_are_never_sent_to_the_viewer() {
+    let directory = temp_directory("read-legacy-secret");
+    let store = ProcessLogStore::new(ProcessLogStoreConfig::new(&directory));
+    let id = ProjectId::new("project-alpha").expect("valid project");
+    let service = test_service(BTreeMap::new());
+    store
+        .append(&id, &service, &output(OutputStream::Stdout, b"API_TO"))
+        .await
+        .expect("first");
+    store
+        .append(
+            &id,
+            &service,
+            &output(OutputStream::Stdout, b"KEN=legacy-secret\n"),
+        )
+        .await
+        .expect("second");
+    let snapshot = store.read_recent(&id, &service).await.expect("read");
+    assert_eq!(snapshot.entries.len(), 2);
+    assert!(snapshot.entries.iter().all(|entry| entry.redacted));
+    assert!(
+        !serde_json::to_string(&snapshot)
+            .expect("JSON")
+            .contains("legacy-secret")
+    );
+    tokio::fs::remove_dir_all(directory).await.expect("cleanup");
+}

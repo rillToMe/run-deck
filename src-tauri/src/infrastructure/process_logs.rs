@@ -11,10 +11,13 @@ use tokio::{
 };
 
 pub use crate::application::PersistedLogEvent;
-use crate::application::ProcessOutputSink;
+use crate::application::{ProcessOutputCapture, ProcessOutputSink};
 use crate::domain::{EnvironmentValue, ProcessOutput, ProjectId, Service};
 
+mod capture;
 mod reader;
+mod redaction;
+mod terminal;
 
 static NEXT_EVENT_ID: AtomicU64 = AtomicU64::new(1);
 const DEFAULT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -90,12 +93,24 @@ impl ProcessLogStore {
         service: &Service,
         output: &ProcessOutput,
     ) -> Result<PersistedLogEvent, ProcessLogError> {
+        let mut text = terminal::normalize(&output.bytes);
+        redaction::Redactor::default().redact(&mut text, service);
+        self.append_normalized(project_id, service, output.stream, text)
+            .await
+    }
+
+    async fn append_normalized(
+        &self,
+        project_id: &ProjectId,
+        service: &Service,
+        stream: crate::domain::OutputStream,
+        mut text: terminal::NormalizedText,
+    ) -> Result<PersistedLogEvent, ProcessLogError> {
         let _operation = self.operation.lock().await;
-        let decoded = String::from_utf8_lossy(&output.bytes);
-        let (sanitized, ansi_sequences_removed) = sanitize_terminal_controls(&decoded);
-        let mut content = redact_content(&sanitized, service);
-        let redacted = content != sanitized;
-        let truncated = truncate_utf8(&mut content, self.config.max_entry_bytes);
+        if truncate_utf8(&mut text.content, self.config.max_entry_bytes) {
+            text.truncated = true;
+            text.styles.clear();
+        }
         let timestamp_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -112,13 +127,14 @@ impl ProcessLogStore {
             project_id: project_id.as_str().to_owned(),
             service_id: service.id().as_str().to_owned(),
             timestamp_unix_ms,
-            stream: output.stream,
-            stored_byte_length: content.len(),
-            ansi_sequences_removed,
-            original_byte_length: output.bytes.len() as u64,
-            redacted,
-            truncated,
-            content,
+            stream,
+            stored_byte_length: text.content.len(),
+            ansi_sequences_removed: text.controls_removed,
+            original_byte_length: text.original_bytes,
+            redacted: text.redacted,
+            truncated: text.truncated,
+            content: text.content,
+            ansi_styles: text.styles,
         };
         let mut encoded = serde_json::to_vec(&event)
             .map_err(|error| ProcessLogError::Serialization(error.to_string()))?;
@@ -127,6 +143,7 @@ impl ProcessLogStore {
             let excess = (encoded.len() as u64 - self.config.max_file_bytes) as usize;
             let target = event.content.len().saturating_sub(excess.max(1));
             event.truncated = true;
+            event.ansi_styles.clear();
             truncate_utf8(&mut event.content, target);
             event.stored_byte_length = event.content.len();
             encoded = serde_json::to_vec(&event)
@@ -202,6 +219,16 @@ impl ProcessLogStore {
 }
 
 impl ProcessOutputSink for ProcessLogStore {
+    fn begin_capture<'a>(
+        &'a self,
+        project_id: &'a ProjectId,
+        service: &'a Service,
+    ) -> Option<Box<dyn ProcessOutputCapture + 'a>> {
+        Some(Box::new(capture::LogCapture::new(
+            self, project_id, service,
+        )))
+    }
+
     fn persist<'a>(
         &'a self,
         project_id: &'a ProjectId,
@@ -243,7 +270,7 @@ fn storage_key(project_id: &str, service_id: &str) -> u64 {
 }
 
 fn redact_content(content: &str, service: &Service) -> String {
-    let mut redacted = redact_sensitive_fields(content);
+    let mut redacted = redact_sensitive_fields(content).0;
     for (name, value) in service.environment() {
         if !is_sensitive_name(name) {
             continue;
@@ -251,64 +278,24 @@ fn redact_content(content: &str, service: &Service) -> String {
         if let EnvironmentValue::Literal(secret) = value
             && !secret.is_empty()
         {
-            redacted = redacted.replace(secret, "[REDACTED]");
+            for part in secret.lines().filter(|part| !part.is_empty()) {
+                redacted = redacted.replace(part, "[REDACTED]");
+            }
         }
     }
     redact_bearer_tokens(&redacted)
 }
 
 fn sanitize_terminal_controls(content: &str) -> (String, bool) {
-    let bytes = content.as_bytes();
-    let mut sanitized = String::with_capacity(content.len());
-    let mut index = 0;
-    let mut removed = false;
-    while index < bytes.len() {
-        if bytes[index] == 0x1b {
-            removed = true;
-            if bytes.get(index + 1) == Some(&b'[') {
-                index += 2;
-                while index < bytes.len() {
-                    let byte = bytes[index];
-                    index += 1;
-                    if (0x40..=0x7e).contains(&byte) {
-                        break;
-                    }
-                }
-            } else if bytes.get(index + 1) == Some(&b']') {
-                index += 2;
-                while index < bytes.len() {
-                    if bytes[index] == 0x07 {
-                        index += 1;
-                        break;
-                    }
-                    if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'\\') {
-                        index += 2;
-                        break;
-                    }
-                    index += 1;
-                }
-            } else {
-                index += 1;
-            }
-            continue;
-        }
-        let Some(character) = content[index..].chars().next() else {
-            break;
-        };
-        if character.is_control() && !matches!(character, '\n' | '\r' | '\t') {
-            removed = true;
-        } else {
-            sanitized.push(character);
-        }
-        index += character.len_utf8();
-    }
-    (sanitized, removed)
+    let text = terminal::normalize(content.as_bytes());
+    (text.content, text.controls_removed)
 }
 
-fn redact_sensitive_fields(content: &str) -> String {
+fn redact_sensitive_fields(content: &str) -> (String, Option<redaction::Continuation>) {
     let bytes = content.as_bytes();
     let mut ranges = Vec::new();
     let mut index = 0;
+    let mut continuation = None;
     while index < bytes.len() {
         if !is_key_byte(bytes[index]) || (index > 0 && is_key_byte(bytes[index - 1])) {
             index += 1;
@@ -340,6 +327,7 @@ fn redact_sensitive_fields(content: &str) -> String {
             value_start += 1;
         }
         if value_start >= bytes.len() {
+            continuation = Some(redaction::Continuation::Value);
             continue;
         }
         let quote = matches!(bytes[value_start], b'"' | b'\'').then_some(bytes[value_start]);
@@ -355,11 +343,15 @@ fn redact_sensitive_fields(content: &str) -> String {
             secret_start += 7;
         }
         let mut value_end = secret_start;
+        let mut escaped = false;
+        let mut closed = false;
         while value_end < bytes.len() {
             if let Some(quote) = quote {
-                if bytes[value_end] == quote {
+                if bytes[value_end] == quote && !escaped {
+                    closed = true;
                     break;
                 }
+                escaped = bytes[value_end] == b'\\' && !escaped;
             } else if bytes[value_end].is_ascii_whitespace()
                 || matches!(bytes[value_end], b',' | b';' | b'&')
                 || bytes[value_end] == b'"'
@@ -368,11 +360,19 @@ fn redact_sensitive_fields(content: &str) -> String {
             }
             value_end += 1;
         }
+        if let Some(quote) = quote
+            && !closed
+        {
+            continuation = Some(redaction::Continuation::Quote(quote));
+        }
+        while value_end > secret_start && matches!(bytes[value_end - 1], b'\r' | b'\n') {
+            value_end -= 1;
+        }
         if value_end > secret_start {
             ranges.push((secret_start, value_end));
         }
     }
-    replace_ranges(content, ranges)
+    (replace_ranges(content, ranges), continuation)
 }
 
 fn redact_bearer_tokens(content: &str) -> String {
