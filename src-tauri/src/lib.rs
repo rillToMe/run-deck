@@ -30,13 +30,14 @@ pub fn run() -> tauri::Result<()> {
             app.manage(logs.clone());
             let controller = std::sync::Arc::new(application::RuntimeController::new(
                 |_| infrastructure::NativeProcessAdapter,
-                logs,
+                logs.clone(),
                 ipc::runtime::desktop_options().map_err(std::io::Error::other)?,
                 std::time::Duration::from_secs(10),
             ));
             app.manage(ipc::runtime::RuntimeTasks::start(
                 app.handle().clone(),
                 &controller,
+                &logs,
             ));
             app.manage(controller);
             Ok(())
@@ -50,7 +51,8 @@ pub fn run() -> tauri::Result<()> {
             ipc::select_project,
             ipc::remove_project,
             ipc::runtime::get_project_runtime,
-            ipc::runtime::control_project
+            ipc::runtime::control_project,
+            ipc::logs::get_service_logs
         ])
         .build(tauri::generate_context!())?;
     app.run(|app, event| {

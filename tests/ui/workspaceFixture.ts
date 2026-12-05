@@ -2,6 +2,7 @@ import type { Page } from "@playwright/test";
 import { emit } from "@tauri-apps/api/event";
 import type { ProjectDraft, ProjectErrorCode } from "../../src/services/tauri";
 import type { ProjectRuntimeStatus } from "../../src/services/runtime";
+import type { ServiceLogSnapshot } from "../../src/services/logs";
 
 export interface FixtureFailure {
   remaining: number;
@@ -12,6 +13,7 @@ export interface WorkspaceFixtureOptions {
   projects?: ProjectDraft[];
   failures?: Record<string, FixtureFailure>;
   delays?: Record<string, number>;
+  logs?: Record<string, ServiceLogSnapshot>;
 }
 
 export interface WorkspaceFixtureState {
@@ -23,6 +25,8 @@ export interface WorkspaceFixtureState {
   listeners: number[];
   runtimeListeners: number[];
   runtimes: Record<string, ProjectRuntimeStatus>;
+  logs: Record<string, ServiceLogSnapshot>;
+  logListeners: number[];
 }
 
 declare global {
@@ -34,6 +38,7 @@ declare global {
     ) => Promise<unknown>;
     emitProjectChange: (payload: unknown) => Promise<void>;
     emitRuntimeChange: (revision: string) => Promise<void>;
+    emitLogChange: (payload: unknown) => Promise<void>;
   }
 }
 
@@ -103,7 +108,7 @@ export async function installWorkspaceFixture(
   options: WorkspaceFixtureOptions = {},
 ) {
   await page.addInitScript(
-    ({ projects, failures, delays }) => {
+    ({ projects, failures, delays, logs }) => {
       const state: WorkspaceFixtureState = {
         projects: structuredClone(projects),
         calls: [],
@@ -113,6 +118,8 @@ export async function installWorkspaceFixture(
         listeners: [],
         runtimeListeners: [],
         runtimes: {},
+        logs: structuredClone(logs),
+        logListeners: [],
       };
       window.workspaceFixture = state;
       window.invokeWorkspaceFixture = async (command, args = {}) => {
@@ -123,8 +130,12 @@ export async function installWorkspaceFixture(
             : typeof args.projectId === "string"
               ? args.projectId
               : "";
+        const serviceId =
+          typeof args.serviceId === "string" ? args.serviceId : "";
         const failure =
-          state.failures[`${command}:${id}`] ?? state.failures[command];
+          state.failures[`${command}:${id}:${serviceId}`] ??
+          state.failures[`${command}:${id}`] ??
+          state.failures[command];
         if (failure && failure.remaining > 0) {
           failure.remaining -= 1;
           throw { code: failure.code, message: "Synthetic backend failure" };
@@ -169,8 +180,26 @@ export async function installWorkspaceFixture(
           command === "get_project_runtime"
             ? structuredClone(runtimeStatus())
             : null;
+        const logSnapshot =
+          command === "get_service_logs"
+            ? structuredClone(
+                state.logs[`${id}/${serviceId}`] ??
+                  ({
+                    version: 1,
+                    revision: "0",
+                    projectId: id,
+                    serviceId,
+                    entries: [],
+                    limited: false,
+                    skippedEntries: 0,
+                  } satisfies ServiceLogSnapshot),
+              )
+            : null;
         const delay =
-          state.delays[`${command}:${id}`] ?? state.delays[command] ?? 0;
+          state.delays[`${command}:${id}:${serviceId}`] ??
+          state.delays[`${command}:${id}`] ??
+          state.delays[command] ??
+          0;
         if (delay > 0)
           await new Promise((resolve) => setTimeout(resolve, delay));
         const summary = (project: ProjectDraft) => ({
@@ -179,6 +208,7 @@ export async function installWorkspaceFixture(
           serviceCount: project.services.length,
         });
         if (command === "get_project_runtime") return runtimeSnapshot;
+        if (command === "get_service_logs") return logSnapshot;
         if (command === "control_project")
           return structuredClone(runtimeStatus());
         if (command === "list_projects") return snapshot.map(summary);
@@ -248,6 +278,7 @@ export async function installWorkspaceFixture(
       projects: options.projects ?? fixtureProjects,
       failures: options.failures ?? {},
       delays: options.delays ?? {},
+      logs: options.logs ?? {},
     },
   );
   await page.route("**/src/main.tsx*", async (route) => {
@@ -281,6 +312,7 @@ export function recordWorkspaceEvents() {
     emit("devdeck://project-changed", payload);
   window.emitRuntimeChange = (revision) =>
     emit("devdeck://runtime-changed", { version: 1, revision });
+  window.emitLogChange = (payload) => emit("devdeck://logs-changed", payload);
   internals.invoke = async (command, args = {}, options) => {
     if (!command.startsWith("plugin:event|"))
       return invoke(command, args, options);
@@ -298,12 +330,17 @@ export function recordWorkspaceEvents() {
         throw new Error("Expected a mock listener ID");
       if (args.event === "devdeck://runtime-changed")
         state.runtimeListeners.push(result);
+      else if (args.event === "devdeck://logs-changed")
+        state.logListeners.push(result);
       else state.listeners.push(result);
       const delay = state.delays[command] ?? 0;
       if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
     } else if (command === "plugin:event|unlisten") {
       state.listeners = state.listeners.filter((id) => id !== args.eventId);
       state.runtimeListeners = state.runtimeListeners.filter(
+        (id) => id !== args.eventId,
+      );
+      state.logListeners = state.logListeners.filter(
         (id) => id !== args.eventId,
       );
     }

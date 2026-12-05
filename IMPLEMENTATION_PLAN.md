@@ -298,7 +298,7 @@ Catatan konkurensi lifecycle:
 - [x] Buat sidebar, dashboard, project forms, dan service list/detail. (Baru diuji di Windows; Linux/macOS belum diuji.)
 - [x] Buat typed frontend IPC service dan pembersihan event subscriptions. (CRUD dan event konfigurasi diuji di Windows; kontrak runtime mengikuti kontrol layanan.)
 - [x] Buat kontrol layanan dan Run All/Stop All yang mencerminkan state core. (Baru diuji di Windows; Linux/macOS belum diuji.)
-- [ ] Buat log viewer read-only dengan filter, search, copy, auto-scroll, dan wrapping.
+- [x] Buat log viewer read-only dengan filter, search, copy, auto-scroll, dan wrapping. (Baru diuji di Windows; Linux/macOS belum diuji.)
 - [ ] Tangani ANSI/log tak tepercaya, output besar, keyboard, focus, dan ukuran jendela kecil.
 
 Catatan fondasi UI: `src/styles/tokens.css` menyediakan palet monokrom terang/gelap sesuai `spec/DESIGN.md`, warna semantik, tipografi, spacing, ukuran kontrol, radius, focus, motion, dan layer overlay. Tema mengikuti preferensi OS; atribut `data-theme` pada root memberi override eksplisit. Token sekunder untuk teks dan batas kontrol menjaga kontras pada background aplikasi; warna muted dibatasi untuk konten nonaktif.
@@ -311,7 +311,7 @@ Verifikasi fondasi mencakup 20 tes browser Microsoft Edge di Windows: label/erro
 
 Verifikasi workspace menambah 15 tes browser untuk CRUD, validasi, error/retry, respons pemilihan project yang terlambat, argumen persis, environment references, dependency removal, fokus keyboard, dan ukuran 1280/800/360px. Seluruh 35 tes browser lulus, termasuk regresi fokus direktori yang wajib diisi dan pemulihan fokus setelah membatalkan penghapusan. Dashboard, panel service, dan form juga ditinjau secara visual pada dua tema. Pengujian jendela Tauri dilewati sesuai permintaan pengguna; Linux/macOS belum diuji.
 
-Aktivitas proses, PID, last exit, dan jumlah layanan aktif/gagal terhubung ke snapshot application core melalui typed IPC runtime. Health/readiness tetap `not_checked`; execution history dan log viewer mengikuti item berikutnya. Nilai konfigurasi dan status proses tetap dibedakan; environment values tidak ditampilkan pada panel detail.
+Aktivitas proses, PID, last exit, dan jumlah layanan aktif/gagal terhubung ke snapshot application core melalui typed IPC runtime. Health/readiness tetap `not_checked`; execution history mengikuti fase berikutnya. Log viewer membaca output tersimpan dan menerima notifikasi pembaruan. Nilai konfigurasi dan status proses tetap dibedakan; environment values tidak ditampilkan pada panel detail.
 
 Catatan IPC frontend: `src/services/tauri.ts` memetakan nama command ke request/response bertipe. Backend mengirim `devdeck://project-changed` setelah create/update/remove berhasil disimpan, dengan payload versioned yang hanya memuat ID dan jenis perubahan. Frontend memvalidasi payload dan membaca ulang data melalui command; event tidak menjadi sumber konfigurasi ataupun state proses.
 
@@ -329,6 +329,16 @@ Catatan kontrol layanan:
 - Penutupan aplikasi membatalkan startup, menghentikan semua project yang dikelola, menunggu output capture serta pengawas, lalu mengizinkan exit. Cleanup gagal mempertahankan jendela dan state untuk retry. Integrasi close event dikompilasi; pengujian jendela Tauri interaktif tetap dilewati sesuai permintaan pengguna.
 - Regresi baru mencakup stop individual/dependency protection, IPC dengan native process nyata, reuse proses saat start berulang, restart, konfigurasi aktif, cancellation, request bersamaan, abort, hasil parsial, cleanup retry, event bridge tanpa secret, dan output terakhir sebelum shutdown. Total suite Rust: 131 lulus, 0 gagal, 1 helper ignored.
 - Lima belas tes browser kontrol memeriksa state authoritative, tombol busy, PID/exit, hasil parsial, Stop All saat startup, error/retry, respons terlambat, reconnect/cleanup, keyboard, dan lebar 1280/800/360px. Total 60 tes browser lulus. Inspeksi visual dua tema, build/typecheck, Clippy, format file terkait, diff check, pemeriksaan desain, dan audit dependency juga dijalankan di Windows. Linux/macOS belum diuji.
+
+Catatan log viewer:
+
+- Navigasi Logs dan tombol View logs pada detail service membuka console individual. Viewer menampilkan timestamp UTC serta label stdout/stderr, filter stream, pencarian literal tanpa membedakan huruf besar/kecil, Copy visible, auto-scroll, dan wrapping. Teks dapat dipilih untuk menyalin kutipan melalui keyboard. Auto-scroll berhenti ketika pengguna menggulir ke output sebelumnya dan dapat diaktifkan kembali secara eksplisit.
+- Clear view hanya menyembunyikan entri yang sudah dimuat pada sesi console tersebut. Pembaruan berikutnya menampilkan output baru; refresh tidak memunculkan kembali entri yang disembunyikan. Tidak ada command penghapusan file atau penulisan stdin.
+- Command `get_service_logs` memvalidasi pasangan ID project/service melalui application layer dan membaca penyimpanan log yang sudah ada melalui kontrak `ProcessLogReader`. Request tidak menerima path file. Bentuk JSONL tersimpan tetap kompatibel. Pembacaan dibatasi 1 MiB dari maksimal lima file terbaru; response maksimal 500 entri dan 512 KiB konten. Viewer memberi tahu bila jendela dibatasi atau entri rusak dilewati. Search/copy berlaku pada entri yang dimuat.
+- Append menunggu write/flush selesai sebelum mengubah revision. Observer aplikasi menggabungkan perubahan log pada interval 500 ms dan mengirim `devdeck://logs-changed` berisi version/revision saja. Frontend membaca snapshot terbaru, menggabungkan notifikasi selama request aktif, mengabaikan respons console lama, dan melepas listener saat console ditutup atau diganti. Error menampilkan retry/reconnect; clipboard yang ditolak menyediakan petunjuk copy melalui keyboard.
+- Konten ditampilkan sebagai teks React dan memakai sanitizer/redactor penyimpanan yang sudah tersedia. ANSI control sequences dihapus; dukungan warna ANSI dan hardening menyeluruh untuk output besar tetap mengikuti item berikutnya. Tidak ada dependency baru.
+- Enam regresi Rust baru memeriksa urutan file rotasi, batas entri/byte, file besar/parsial/rusak, isolasi ID service, error storage aman, notifikasi setelah output proses native tersimpan, dan penghentian observer. Suite Rust: 137 lulus, 0 gagal, 1 helper ignored. Delapan belas regresi browser memeriksa filter/search, copy/fallback, clear, auto-scroll, wrapping, respons lama, error/reconnect/cleanup, serta ukuran 1280/800/360px pada tema terang/gelap; total 78 tes browser lulus.
+- Build/typecheck, Clippy `-D warnings`, Cargo check, format, diff check, inspeksi enam screenshot, dan pemeriksaan desain lulus. Review akhir UI tidak menemukan perbaikan material. Pengujian dilakukan di Windows; jendela Tauri interaktif tetap dilewati sesuai permintaan pengguna. Linux/macOS belum diuji.
 
 ### Fase 5 — Health dan diagnostics
 

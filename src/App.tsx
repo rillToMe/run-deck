@@ -21,6 +21,7 @@ import { useProjects } from "./features/projects/useProjects";
 import { ServicesView } from "./features/services/ServicesView";
 import { useProjectRuntime } from "./features/services/useProjectRuntime";
 import { RuntimeFeedback } from "./features/services/RuntimeFeedback";
+import { LogsView } from "./features/logs/LogsView";
 import "./styles/workspace.css";
 
 function App() {
@@ -95,6 +96,12 @@ function App() {
           onSelectService={selectService}
           runtime={runtime.snapshot}
         />
+      ) : view === "logs" ? (
+        <LogsView
+          project={project}
+          selectedId={selectedServiceId}
+          onSelect={setSelectedServiceId}
+        />
       ) : (
         <ServicesView
           project={project}
@@ -106,6 +113,10 @@ function App() {
           onSaved={setSelectedServiceId}
           returnFocusRef={heading}
           runtime={runtime}
+          onViewLogs={(id) => {
+            setSelectedServiceId(id);
+            navigate("logs");
+          }}
         />
       );
   } else if (
@@ -185,7 +196,9 @@ function App() {
                 ? "Manage your development workspaces."
                 : view === "services"
                   ? "Inspect and configure the selected project's services."
-                  : "Your selected project at a glance."}
+                  : view === "logs"
+                    ? "Read saved service output and follow new logs."
+                    : "Your selected project at a glance."}
             </p>
           </div>
           <div className="workspace-actions">

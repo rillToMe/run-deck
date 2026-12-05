@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { ProjectRuntimeStatus, RuntimeAction } from "./runtime";
+import type { ServiceLogSnapshot } from "./logs";
 
 export type AdapterKind = "native_process" | "ssh_tunnel" | "http_tunnel";
 
@@ -47,7 +48,8 @@ export type ProjectErrorCode =
   | "configuration_in_use"
   | "application_closing"
   | "invalid_service_request"
-  | "unsupported_adapter";
+  | "unsupported_adapter"
+  | "log_read_failure";
 
 export class ProjectIpcError extends Error {
   constructor(
@@ -74,6 +76,10 @@ interface ProjectCommands {
 }
 
 interface RuntimeCommands {
+  get_service_logs: {
+    args: { projectId: string; serviceId: string };
+    result: ServiceLogSnapshot;
+  };
   get_project_runtime: {
     args: { projectId: string };
     result: ProjectRuntimeStatus;
@@ -101,7 +107,8 @@ function isIpcErrorPayload(error: unknown): error is IpcErrorPayload {
       error.code === "configuration_in_use" ||
       error.code === "application_closing" ||
       error.code === "invalid_service_request" ||
-      error.code === "unsupported_adapter") &&
+      error.code === "unsupported_adapter" ||
+      error.code === "log_read_failure") &&
     "message" in error &&
     typeof error.message === "string"
   );

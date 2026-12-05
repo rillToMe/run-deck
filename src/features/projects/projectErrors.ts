@@ -21,6 +21,8 @@ export function projectErrorMessage(error: unknown): string {
         return "The service operation is invalid. Refresh the project configuration.";
       case "unsupported_adapter":
         return "This project requires an adapter that is not available yet.";
+      case "log_read_failure":
+        return "Could not read saved service logs. Refresh logs to retry.";
     }
   }
   return "The request could not be completed. Try again from the DevDeck desktop app.";

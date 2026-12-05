@@ -14,11 +14,12 @@ use super::error::IpcError;
 use crate::{
     application::{ProjectRuntimeStatus, RuntimeAction, RuntimeController},
     domain::{ProjectId, ServiceId},
-    infrastructure::{NativeProcessAdapter, SqliteProjectRepository},
+    infrastructure::{NativeProcessAdapter, ProcessLogStore, SqliteProjectRepository},
 };
 
 pub(crate) type DesktopRuntime = RuntimeController<NativeProcessAdapter>;
 pub(crate) const RUNTIME_CHANGED_EVENT: &str = "devdeck://runtime-changed";
+pub(crate) const LOGS_CHANGED_EVENT: &str = "devdeck://logs-changed";
 
 #[derive(Clone, Serialize)]
 struct RuntimeChanged {
@@ -34,14 +35,29 @@ pub(crate) struct RuntimeTasks {
 }
 
 impl RuntimeTasks {
-    pub fn start<R: Runtime>(app: tauri::AppHandle<R>, controller: &DesktopRuntime) -> Arc<Self> {
+    pub fn start<R: Runtime>(
+        app: tauri::AppHandle<R>,
+        controller: &DesktopRuntime,
+        logs: &ProcessLogStore,
+    ) -> Arc<Self> {
         let (shutdown, mut cancelled) = watch::channel(false);
         let mut changes = controller.subscribe();
+        let mut log_changes = logs.subscribe();
         let observer = tauri::async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(500));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     _ = cancelled.changed() => return,
                     result = changes.changed() => { if result.is_err() { return; } },
+                    _ = interval.tick() => {
+                        if !log_changes.borrow().has_changed() { continue; }
+                        let revision = log_changes.borrow_and_update().to_string();
+                        if let Err(error) = app.emit(LOGS_CHANGED_EVENT, RuntimeChanged { version: 1, revision }) {
+                            eprintln!("Could not publish log update notification: {error}");
+                        }
+                        continue;
+                    },
                 }
                 let revision = changes.borrow_and_update().to_string();
                 if let Err(error) = app.emit(

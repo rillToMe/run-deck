@@ -21,6 +21,24 @@ enum IpcErrorCode {
     ApplicationClosing,
     InvalidServiceRequest,
     UnsupportedAdapter,
+    LogReadFailure,
+}
+
+impl From<crate::application::ServiceLogError> for IpcError {
+    fn from(error: crate::application::ServiceLogError) -> Self {
+        use crate::application::ServiceLogError;
+        match error {
+            ServiceLogError::Project(error) => error.into(),
+            ServiceLogError::ServiceNotFound => Self {
+                code: IpcErrorCode::InvalidServiceRequest,
+                message: "This service is no longer registered in the selected project.",
+            },
+            ServiceLogError::Storage(_) => Self {
+                code: IpcErrorCode::LogReadFailure,
+                message: "Could not read saved service logs. Refresh logs to retry.",
+            },
+        }
+    }
 }
 
 impl From<crate::application::RuntimeControlError> for IpcError {

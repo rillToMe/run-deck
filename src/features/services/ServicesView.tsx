@@ -1,5 +1,5 @@
 import { useEffect, useState, type RefObject } from "react";
-import { Pencil, Plus, Trash2 } from "lucide-react";
+import { Pencil, Plus, TerminalSquare, Trash2 } from "lucide-react";
 import { Button, TextField } from "../../components/ui";
 import type { ProjectDraft } from "../../services/tauri";
 import { RemovalDialog } from "../projects/RemovalDialog";
@@ -19,6 +19,7 @@ interface ServicesViewProps {
   onSave: (draft: ProjectDraft, create: boolean) => Promise<void>;
   returnFocusRef: RefObject<HTMLElement | null>;
   runtime: ProjectRuntime;
+  onViewLogs: (id: string) => void;
 }
 
 export function ServicesView({
@@ -31,6 +32,7 @@ export function ServicesView({
   onSave,
   returnFocusRef,
   runtime,
+  onViewLogs,
 }: ServicesViewProps) {
   const [query, setQuery] = useState("");
   useEffect(() => {
@@ -99,6 +101,10 @@ export function ServicesView({
                   serviceId={selected.id}
                   disabled={disabled}
                 />
+                <Button size="small" onClick={() => onViewLogs(selected.id)}>
+                  <TerminalSquare aria-hidden="true" />
+                  View logs
+                </Button>
                 <p className="workspace-help">
                   Start includes required dependencies. Stop and restart stop
                   dependent services first; restart leaves dependents waiting

@@ -1,4 +1,5 @@
 mod error;
+pub(crate) mod logs;
 mod project_events;
 pub(crate) mod runtime;
 

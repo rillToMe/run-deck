@@ -1,9 +1,14 @@
+mod logs;
 mod project_orchestrator;
 mod project_repository;
 mod projects;
 mod runtime;
 mod service_lifecycle;
 
+pub use logs::{
+    MAX_LOG_CONTENT_BYTES, MAX_LOG_ENTRIES, PersistedLogEvent, ProcessLogReader, ServiceLogError,
+    ServiceLogSnapshot, get_service_logs,
+};
 pub use runtime::{ProjectRuntimeStatus, RuntimeAction, RuntimeControlError, RuntimeController};
 
 pub use project_orchestrator::{

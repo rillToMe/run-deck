@@ -1,7 +1,7 @@
 use super::*;
 use tauri::Manager;
 
-fn native_project() -> Value {
+pub(super) fn native_project() -> Value {
     let mut value = project();
     value["services"][0]["command"] = json!({
         "executable": std::env::current_exe().expect("test executable should exist"),
@@ -192,8 +192,14 @@ fn runtime_bridge_emits_only_version_and_revision_and_joins_its_observer() {
         .state::<Arc<super::super::runtime::DesktopRuntime>>()
         .inner()
         .clone();
-    let tasks =
-        super::super::runtime::RuntimeTasks::start(fixture._app.handle().clone(), &controller);
+    let tasks = super::super::runtime::RuntimeTasks::start(
+        fixture._app.handle().clone(),
+        &controller,
+        fixture
+            ._app
+            .state::<Arc<crate::infrastructure::ProcessLogStore>>()
+            .inner(),
+    );
     let (sender, receiver) = std::sync::mpsc::channel();
     fixture
         ._app

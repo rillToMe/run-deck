@@ -11,6 +11,7 @@ use tauri::{
 use super::project_events::PROJECT_CHANGED_EVENT;
 use crate::infrastructure::SqliteProjectRepository;
 
+mod log_tests;
 mod runtime_tests;
 
 struct Fixture {
@@ -22,6 +23,24 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::build(
+            Arc::new(crate::infrastructure::ProcessLogStore::new(
+                crate::infrastructure::ProcessLogStoreConfig::new(
+                    std::env::temp_dir().join("devdeck-unused-ipc-logs"),
+                ),
+            )),
+            Arc::new(TestOutputSink),
+        )
+    }
+
+    fn with_logs(logs: Arc<crate::infrastructure::ProcessLogStore>) -> Self {
+        Self::build(logs.clone(), logs)
+    }
+
+    fn build(
+        logs: Arc<crate::infrastructure::ProcessLogStore>,
+        output_sink: Arc<dyn crate::application::ProcessOutputSink>,
+    ) -> Self {
         let pool = tauri::async_runtime::block_on(async {
             sqlx::sqlite::SqlitePoolOptions::new()
                 .max_connections(1)
@@ -34,9 +53,10 @@ impl Fixture {
                 .expect("test migration should apply");
         let app = mock_builder()
             .manage(repository)
+            .manage(logs.clone())
             .manage(Arc::new(super::runtime::DesktopRuntime::new(
                 |_| crate::infrastructure::NativeProcessAdapter,
-                Arc::new(TestOutputSink),
+                output_sink,
                 super::runtime::desktop_options().expect("desktop options should be valid"),
                 std::time::Duration::from_secs(5),
             )))
@@ -49,6 +69,7 @@ impl Fixture {
                 super::remove_project,
                 super::runtime::get_project_runtime,
                 super::runtime::control_project,
+                super::logs::get_service_logs,
             ])
             .build(mock_context(noop_assets()))
             .expect("mock app should build");

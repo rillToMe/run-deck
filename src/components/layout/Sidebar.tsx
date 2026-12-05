@@ -12,12 +12,13 @@ import {
 } from "lucide-react";
 import { Button, IconButton, Tooltip } from "../ui";
 
-export type WorkspaceView = "dashboard" | "projects" | "services";
+export type WorkspaceView = "dashboard" | "projects" | "services" | "logs";
 
 export const viewLabels: Record<WorkspaceView, string> = {
   dashboard: "Dashboard",
   projects: "Projects",
   services: "Services",
+  logs: "Logs",
 };
 
 interface SidebarProps {
@@ -40,6 +41,7 @@ export function Sidebar({ view, onNavigate, disabled }: SidebarProps) {
     { view: "dashboard" as const, icon: LayoutDashboard },
     { view: "projects" as const, icon: FolderOpen },
     { view: "services" as const, icon: Server },
+    { view: "logs" as const, icon: TerminalSquare },
   ];
 
   return (

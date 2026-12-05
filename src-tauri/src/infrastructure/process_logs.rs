@@ -4,15 +4,17 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use serde::{Deserialize, Serialize};
 use tokio::{
     fs::{self, OpenOptions},
     io::AsyncWriteExt,
-    sync::Mutex,
+    sync::{Mutex, watch},
 };
 
+pub use crate::application::PersistedLogEvent;
 use crate::application::ProcessOutputSink;
-use crate::domain::{EnvironmentValue, OutputStream, ProcessOutput, ProjectId, Service};
+use crate::domain::{EnvironmentValue, ProcessOutput, ProjectId, Service};
+
+mod reader;
 
 static NEXT_EVENT_ID: AtomicU64 = AtomicU64::new(1);
 const DEFAULT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -63,25 +65,10 @@ pub enum ProcessLogError {
     Serialization(String),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct PersistedLogEvent {
-    pub event_id: String,
-    pub project_id: String,
-    pub service_id: String,
-    pub timestamp_unix_ms: u64,
-    pub stream: OutputStream,
-    pub content: String,
-    pub ansi_sequences_removed: bool,
-    pub original_byte_length: u64,
-    pub stored_byte_length: usize,
-    pub redacted: bool,
-    pub truncated: bool,
-}
-
 pub struct ProcessLogStore {
     config: ProcessLogStoreConfig,
     operation: Mutex<()>,
+    changes: watch::Sender<u64>,
 }
 
 impl ProcessLogStore {
@@ -89,7 +76,12 @@ impl ProcessLogStore {
         Self {
             config,
             operation: Mutex::new(()),
+            changes: watch::channel(0).0,
         }
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
     }
 
     pub async fn append(
@@ -156,6 +148,9 @@ impl ProcessLogStore {
             .await
             .map_err(io_error)?;
         file.write_all(&encoded).await.map_err(io_error)?;
+        file.flush().await.map_err(io_error)?;
+        self.changes
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
         Ok(event)
     }
 
@@ -478,9 +473,11 @@ mod tests {
     use std::{collections::BTreeMap, path::PathBuf};
 
     use super::*;
-    use crate::domain::{AdapterKind, CommandSpec, EnvironmentValue, SecretReference, ServiceId};
+    use crate::domain::{
+        AdapterKind, CommandSpec, EnvironmentValue, OutputStream, SecretReference, ServiceId,
+    };
 
-    fn test_service(environment: BTreeMap<String, EnvironmentValue>) -> Service {
+    pub(super) fn test_service(environment: BTreeMap<String, EnvironmentValue>) -> Service {
         Service::new(
             ServiceId::new("api-service").expect("service ID should be valid"),
             "API service",
@@ -494,11 +491,11 @@ mod tests {
         .expect("service should be valid")
     }
 
-    fn temp_directory(label: &str) -> PathBuf {
+    pub(super) fn temp_directory(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!("devdeck-logs-{label}-{}", std::process::id()))
     }
 
-    fn output(stream: OutputStream, value: &[u8]) -> ProcessOutput {
+    pub(super) fn output(stream: OutputStream, value: &[u8]) -> ProcessOutput {
         ProcessOutput {
             stream,
             bytes: value.to_vec(),
