@@ -16,6 +16,40 @@ enum IpcErrorCode {
     ProjectAlreadyExists,
     ProjectNotFound,
     PersistenceFailure,
+    RuntimeBusy,
+    ConfigurationInUse,
+    ApplicationClosing,
+    InvalidServiceRequest,
+    UnsupportedAdapter,
+}
+
+impl From<crate::application::RuntimeControlError> for IpcError {
+    fn from(error: crate::application::RuntimeControlError) -> Self {
+        use crate::application::RuntimeControlError;
+        match error {
+            RuntimeControlError::Project(error) => error.into(),
+            RuntimeControlError::Busy => Self {
+                code: IpcErrorCode::RuntimeBusy,
+                message: "A project operation is already running. Refresh state before retrying.",
+            },
+            RuntimeControlError::ConfigurationInUse => Self {
+                code: IpcErrorCode::ConfigurationInUse,
+                message: "Stop all services before changing or removing this project configuration.",
+            },
+            RuntimeControlError::Closing => Self {
+                code: IpcErrorCode::ApplicationClosing,
+                message: "DevDeck is stopping managed services before closing.",
+            },
+            RuntimeControlError::InvalidRequest => Self {
+                code: IpcErrorCode::InvalidServiceRequest,
+                message: "The requested service operation is invalid. Refresh the project configuration.",
+            },
+            RuntimeControlError::UnsupportedAdapter => Self {
+                code: IpcErrorCode::UnsupportedAdapter,
+                message: "This project requires an adapter that is not available yet.",
+            },
+        }
+    }
 }
 
 impl From<ApplicationError> for IpcError {

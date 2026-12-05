@@ -189,8 +189,22 @@ pub struct ProjectOrchestrator<A: ServiceAdapter> {
 impl<A: ServiceAdapter + 'static> ProjectOrchestrator<A> {
     pub fn new(
         project: Project,
+        adapter_for: impl FnMut(&Service) -> A,
+        output_sink: Arc<dyn ProcessOutputSink>,
+    ) -> Result<Self, OrchestrationError> {
+        Self::with_runtime_changes(
+            project,
+            adapter_for,
+            output_sink,
+            tokio::sync::watch::channel(0).0,
+        )
+    }
+
+    pub(crate) fn with_runtime_changes(
+        project: Project,
         mut adapter_for: impl FnMut(&Service) -> A,
         output_sink: Arc<dyn ProcessOutputSink>,
+        changes: tokio::sync::watch::Sender<u64>,
     ) -> Result<Self, OrchestrationError> {
         project.validate()?;
         let graph = DependencyGraph::new(project.services())?;
@@ -216,6 +230,7 @@ impl<A: ServiceAdapter + 'static> ProjectOrchestrator<A> {
                         adapter,
                         output_sink.clone(),
                         notifications.clone(),
+                        changes.clone(),
                     )),
                     recovery: Mutex::new(RecoveryControl::default()),
                 },

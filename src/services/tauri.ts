@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { ProjectRuntimeStatus, RuntimeAction } from "./runtime";
 
 export type AdapterKind = "native_process" | "ssh_tunnel" | "http_tunnel";
 
@@ -41,7 +42,12 @@ export type ProjectErrorCode =
   | "invalid_project"
   | "project_already_exists"
   | "project_not_found"
-  | "persistence_failure";
+  | "persistence_failure"
+  | "runtime_busy"
+  | "configuration_in_use"
+  | "application_closing"
+  | "invalid_service_request"
+  | "unsupported_adapter";
 
 export class ProjectIpcError extends Error {
   constructor(
@@ -67,6 +73,21 @@ interface ProjectCommands {
   remove_project: { args: { id: string }; result: void };
 }
 
+interface RuntimeCommands {
+  get_project_runtime: {
+    args: { projectId: string };
+    result: ProjectRuntimeStatus;
+  };
+  control_project: {
+    args: {
+      projectId: string;
+      action: RuntimeAction;
+      serviceId: string | null;
+    };
+    result: ProjectRuntimeStatus;
+  };
+}
+
 function isIpcErrorPayload(error: unknown): error is IpcErrorPayload {
   return (
     typeof error === "object" &&
@@ -75,7 +96,12 @@ function isIpcErrorPayload(error: unknown): error is IpcErrorPayload {
     (error.code === "invalid_project" ||
       error.code === "project_already_exists" ||
       error.code === "project_not_found" ||
-      error.code === "persistence_failure") &&
+      error.code === "persistence_failure" ||
+      error.code === "runtime_busy" ||
+      error.code === "configuration_in_use" ||
+      error.code === "application_closing" ||
+      error.code === "invalid_service_request" ||
+      error.code === "unsupported_adapter") &&
     "message" in error &&
     typeof error.message === "string"
   );
@@ -101,6 +127,19 @@ async function invokeProject<Command extends keyof ProjectCommands>(
     if (isIpcErrorPayload(error)) {
       throw new ProjectIpcError(error.code, error.message);
     }
+    throw error;
+  }
+}
+
+export async function invokeRuntime<Command extends keyof RuntimeCommands>(
+  command: Command,
+  args: RuntimeCommands[Command]["args"],
+): Promise<RuntimeCommands[Command]["result"]> {
+  try {
+    return await invoke<RuntimeCommands[Command]["result"]>(command, args);
+  } catch (error: unknown) {
+    if (isIpcErrorPayload(error))
+      throw new ProjectIpcError(error.code, error.message);
     throw error;
   }
 }

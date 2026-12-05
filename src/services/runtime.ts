@@ -1,0 +1,91 @@
+import { invokeRuntime } from "./tauri";
+import { subscribeEvent, type EventHandlers } from "./events";
+
+export type ProcessState =
+  "stopped" | "starting" | "running" | "stopping" | "failed";
+export type RuntimeAction =
+  "start" | "stop" | "restart" | "run_all" | "stop_all";
+
+export interface RuntimeIssue {
+  serviceId: string | null;
+  code: string;
+  message: string;
+}
+export interface RuntimeOperation {
+  action: RuntimeAction;
+  serviceId: string | null;
+}
+export interface RuntimeResult {
+  action: RuntimeAction;
+  outcome: "succeeded" | "partial" | "failed" | "cancelled";
+  issues: RuntimeIssue[];
+}
+export interface ServiceRuntimeStatus {
+  serviceId: string;
+  state: ProcessState;
+  readiness: "not_checked";
+  processId: number | null;
+  lastExit: { code: number | null; success: boolean } | null;
+  lastError: RuntimeIssue | null;
+  canStart: boolean;
+  canStop: boolean;
+  canRestart: boolean;
+}
+export interface ProjectRuntimeStatus {
+  version: 1;
+  revision: string;
+  projectId: string;
+  operation: RuntimeOperation | null;
+  lastResult: RuntimeResult | null;
+  services: ServiceRuntimeStatus[];
+  canRunAll: boolean;
+  canStopAll: boolean;
+  canEditConfiguration: boolean;
+  closing: boolean;
+  shutdownFailed: boolean;
+  executionUnavailable: string | null;
+}
+
+interface RuntimeChangeEvent {
+  version: 1;
+  revision: string;
+}
+function isRuntimeChange(value: unknown): value is RuntimeChangeEvent {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "version" in value &&
+    value.version === 1 &&
+    "revision" in value &&
+    typeof value.revision === "string" &&
+    /^\d+$/.test(value.revision)
+  );
+}
+
+export function subscribeRuntimeChanges(
+  handlers: EventHandlers<RuntimeChangeEvent>,
+): () => void {
+  return subscribeEvent(
+    "devdeck://runtime-changed",
+    isRuntimeChange,
+    handlers,
+    "Could not remove the runtime update listener.",
+  );
+}
+
+export function getProjectRuntime(
+  projectId: string,
+): Promise<ProjectRuntimeStatus> {
+  return invokeRuntime("get_project_runtime", { projectId });
+}
+export function controlProject(
+  projectId: string,
+  action: RuntimeAction,
+  serviceId?: string,
+): Promise<ProjectRuntimeStatus> {
+  return invokeRuntime("control_project", {
+    projectId,
+    action,
+    serviceId: serviceId ?? null,
+  });
+}

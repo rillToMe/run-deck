@@ -6,6 +6,8 @@ import { RemovalDialog } from "../projects/RemovalDialog";
 import { ServiceDetail } from "./ServiceDetail";
 import { ServiceForm } from "./ServiceForm";
 import { ServiceList } from "./ServiceList";
+import { ServiceControls } from "./ServiceControls";
+import type { ProjectRuntime } from "./useProjectRuntime";
 
 interface ServicesViewProps {
   project: ProjectDraft;
@@ -16,6 +18,7 @@ interface ServicesViewProps {
   onSaved: (id: string) => void;
   onSave: (draft: ProjectDraft, create: boolean) => Promise<void>;
   returnFocusRef: RefObject<HTMLElement | null>;
+  runtime: ProjectRuntime;
 }
 
 export function ServicesView({
@@ -27,6 +30,7 @@ export function ServicesView({
   onSaved,
   onSave,
   returnFocusRef,
+  runtime,
 }: ServicesViewProps) {
   const [query, setQuery] = useState("");
   useEffect(() => {
@@ -40,6 +44,10 @@ export function ServicesView({
         service.dependencies.includes(selected.id),
       )
     : [];
+  const editDisabled =
+    disabled ||
+    !runtime.snapshot?.canEditConfiguration ||
+    runtime.pending.length > 0;
 
   return (
     <>
@@ -53,7 +61,7 @@ export function ServicesView({
         <ServiceForm
           project={project}
           trigger={
-            <Button variant="primary" disabled={disabled}>
+            <Button variant="primary" disabled={editDisabled}>
               <Plus aria-hidden="true" />
               Add service
             </Button>
@@ -73,6 +81,7 @@ export function ServicesView({
             selectedId={selectedId}
             filtered={Boolean(query)}
             onSelect={onSelect}
+            runtime={runtime.snapshot}
           />
         </div>
         {selected && (
@@ -80,14 +89,27 @@ export function ServicesView({
             project={project}
             service={selected}
             onClose={onClose}
+            runtime={runtime.snapshot?.services.find(
+              (status) => status.serviceId === selected.id,
+            )}
             actions={
               <>
+                <ServiceControls
+                  runtime={runtime}
+                  serviceId={selected.id}
+                  disabled={disabled}
+                />
+                <p className="workspace-help">
+                  Start includes required dependencies. Stop and restart stop
+                  dependent services first; restart leaves dependents waiting
+                  for manual start.
+                </p>
                 <ServiceForm
                   key={selected.id}
                   project={project}
                   service={selected}
                   trigger={
-                    <Button size="small" disabled={disabled}>
+                    <Button size="small" disabled={editDisabled}>
                       <Pencil aria-hidden="true" />
                       Edit service
                     </Button>
@@ -111,7 +133,11 @@ export function ServicesView({
                     description="This removes the service configuration from this project. Source files are kept."
                     confirmLabel="Remove service"
                     trigger={
-                      <Button size="small" variant="danger" disabled={disabled}>
+                      <Button
+                        size="small"
+                        variant="danger"
+                        disabled={editDisabled}
+                      >
                         <Trash2 aria-hidden="true" />
                         Remove service
                       </Button>

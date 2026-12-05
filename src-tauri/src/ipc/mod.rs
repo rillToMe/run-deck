@@ -1,13 +1,13 @@
 mod error;
 mod project_events;
+pub(crate) mod runtime;
 
 #[cfg(test)]
 mod tests;
 
 use crate::application::{
     ProjectDraft, ProjectSummary, create_project as create_project_use_case,
-    list_projects as list_projects_use_case, remove_project as remove_project_use_case,
-    select_project as select_project_use_case, update_project as update_project_use_case,
+    list_projects as list_projects_use_case, select_project as select_project_use_case,
     validate_project as validate_project_use_case,
 };
 use crate::domain::ProjectConfiguration;
@@ -37,9 +37,11 @@ pub async fn create_project<R: tauri::Runtime>(
 pub async fn update_project<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     repository: tauri::State<'_, crate::infrastructure::SqliteProjectRepository>,
+    runtime: tauri::State<'_, std::sync::Arc<self::runtime::DesktopRuntime>>,
     project: ProjectDraft,
 ) -> Result<ProjectSummary, IpcError> {
-    let summary = update_project_use_case(&*repository, project)
+    let summary = runtime
+        .update_project(&*repository, project)
         .await
         .map_err(IpcError::from)?;
     notify_project_change(&app, summary.id(), ProjectChangeKind::Updated);
@@ -69,9 +71,11 @@ pub async fn select_project(
 pub async fn remove_project<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     repository: tauri::State<'_, crate::infrastructure::SqliteProjectRepository>,
+    runtime: tauri::State<'_, std::sync::Arc<self::runtime::DesktopRuntime>>,
     id: String,
 ) -> Result<(), IpcError> {
-    remove_project_use_case(&*repository, id.clone())
+    runtime
+        .remove_project(&*repository, id.clone())
         .await
         .map_err(IpcError::from)?;
     notify_project_change(&app, &id, ProjectChangeKind::Removed);

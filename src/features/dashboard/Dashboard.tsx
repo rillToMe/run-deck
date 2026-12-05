@@ -2,13 +2,34 @@ import { Activity, FolderOpen } from "lucide-react";
 import { EmptyState, StatusIndicator } from "../../components/ui";
 import type { ProjectDraft } from "../../services/tauri";
 import { ServiceList } from "../services/ServiceList";
+import type { ProjectRuntimeStatus } from "../../services/runtime";
 
 interface DashboardProps {
   project: ProjectDraft;
   onSelectService: (id: string, trigger: HTMLButtonElement) => void;
+  runtime: ProjectRuntimeStatus | null;
 }
 
-export function Dashboard({ project, onSelectService }: DashboardProps) {
+export function Dashboard({
+  project,
+  onSelectService,
+  runtime,
+}: DashboardProps) {
+  const active = runtime?.services.filter(
+    (service) => service.state === "running",
+  ).length;
+  const failed = runtime?.services.filter(
+    (service) => service.state === "failed",
+  ).length;
+  const projectStatus = !runtime
+    ? "State unavailable"
+    : runtime.operation
+      ? "Operation in progress"
+      : failed
+        ? "Services failed"
+        : active
+          ? "Processes running"
+          : "Stopped";
   return (
     <div className="dashboard">
       <section className="project-overview" aria-label="Selected project">
@@ -18,7 +39,10 @@ export function Dashboard({ project, onSelectService }: DashboardProps) {
             <h2>{project.name}</h2>
             <code>{project.rootDirectory}</code>
           </div>
-          <StatusIndicator label="Configuration loaded" />
+          <StatusIndicator
+            label={projectStatus}
+            tone={failed ? "danger" : active ? "success" : "neutral"}
+          />
         </div>
         <dl className="workspace-metrics">
           <div>
@@ -33,15 +57,19 @@ export function Dashboard({ project, onSelectService }: DashboardProps) {
           </div>
           <div>
             <dt>Active services</dt>
-            <dd className="metric-unavailable">Not available</dd>
+            <dd className={runtime ? undefined : "metric-unavailable"}>
+              {active ?? "Not available"}
+            </dd>
           </div>
           <div>
             <dt>Failed services</dt>
-            <dd className="metric-unavailable">Not available</dd>
+            <dd className={runtime ? undefined : "metric-unavailable"}>
+              {failed ?? "Not available"}
+            </dd>
           </div>
         </dl>
         <p className="workspace-help">
-          Live service activity is not available for this workspace.
+          Running reports process activity. Readiness has not been checked.
         </p>
       </section>
       <section
@@ -54,7 +82,11 @@ export function Dashboard({ project, onSelectService }: DashboardProps) {
             {project.services.length} configured
           </span>
         </div>
-        <ServiceList services={project.services} onSelect={onSelectService} />
+        <ServiceList
+          services={project.services}
+          onSelect={onSelectService}
+          runtime={runtime}
+        />
       </section>
       <section
         className="workspace-section"

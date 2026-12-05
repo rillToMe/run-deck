@@ -1,7 +1,10 @@
 mod project_orchestrator;
 mod project_repository;
 mod projects;
+mod runtime;
 mod service_lifecycle;
+
+pub use runtime::{ProjectRuntimeStatus, RuntimeAction, RuntimeControlError, RuntimeController};
 
 pub use project_orchestrator::{
     DependencyReadiness, OrchestrationError, ProjectOrchestrator, RecoveryStatus, RestartPolicy,

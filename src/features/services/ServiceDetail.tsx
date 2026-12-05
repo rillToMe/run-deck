@@ -3,12 +3,15 @@ import { X } from "lucide-react";
 import { IconButton, StatusIndicator } from "../../components/ui";
 import type { ProjectDraft, ServiceDraft } from "../../services/tauri";
 import { adapterLabels } from "./serviceFormModel";
+import type { ServiceRuntimeStatus } from "../../services/runtime";
+import { ProcessStatus } from "./ServiceControls";
 
 interface ServiceDetailProps {
   service: ServiceDraft;
   project: ProjectDraft;
   actions: ReactNode;
   onClose: () => void;
+  runtime?: ServiceRuntimeStatus;
 }
 
 export function ServiceDetail({
@@ -16,6 +19,7 @@ export function ServiceDetail({
   project,
   actions,
   onClose,
+  runtime,
 }: ServiceDetailProps) {
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
@@ -51,16 +55,28 @@ export function ServiceDetail({
           </dd>
         </div>
         <div>
-          <dt>Activity</dt>
-          <dd>Unavailable</dd>
+          <dt>Process state</dt>
+          <dd>
+            <ProcessStatus status={runtime} />
+          </dd>
         </div>
         <div>
           <dt>Process ID</dt>
-          <dd className="workspace-help">Not available</dd>
+          <dd className="workspace-help">
+            <code>{runtime?.processId ?? "Not available"}</code>
+          </dd>
         </div>
         <div>
-          <dt>Health / last exit</dt>
-          <dd className="workspace-help">Not available</dd>
+          <dt>Readiness</dt>
+          <dd className="workspace-help">Not checked</dd>
+        </div>
+        <div>
+          <dt>Last exit</dt>
+          <dd className="workspace-help">
+            {runtime?.lastExit
+              ? `${runtime.lastExit.success ? "Succeeded" : "Failed"} (code ${runtime.lastExit.code ?? "unavailable"})`
+              : "Not available"}
+          </dd>
         </div>
         <div>
           <dt>Port</dt>
@@ -73,6 +89,11 @@ export function ServiceDetail({
           </dd>
         </div>
       </dl>
+      {runtime?.lastError && (
+        <p className="workspace-help service-runtime-error">
+          {runtime.lastError.message}
+        </p>
+      )}
       <section className="service-detail-section">
         <h3>Command</h3>
         <span className="workspace-help">Executable</span>

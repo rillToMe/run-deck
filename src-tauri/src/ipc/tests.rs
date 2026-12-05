@@ -11,6 +11,8 @@ use tauri::{
 use super::project_events::PROJECT_CHANGED_EVENT;
 use crate::infrastructure::SqliteProjectRepository;
 
+mod runtime_tests;
+
 struct Fixture {
     _app: tauri::App<MockRuntime>,
     pool: sqlx::SqlitePool,
@@ -32,6 +34,12 @@ impl Fixture {
                 .expect("test migration should apply");
         let app = mock_builder()
             .manage(repository)
+            .manage(Arc::new(super::runtime::DesktopRuntime::new(
+                |_| crate::infrastructure::NativeProcessAdapter,
+                Arc::new(TestOutputSink),
+                super::runtime::desktop_options().expect("desktop options should be valid"),
+                std::time::Duration::from_secs(5),
+            )))
             .invoke_handler(tauri::generate_handler![
                 super::validate_project,
                 super::create_project,
@@ -39,6 +47,8 @@ impl Fixture {
                 super::list_projects,
                 super::select_project,
                 super::remove_project,
+                super::runtime::get_project_runtime,
+                super::runtime::control_project,
             ])
             .build(mock_context(noop_assets()))
             .expect("mock app should build");
@@ -91,6 +101,19 @@ impl Fixture {
             .lock()
             .expect("events lock should succeed")
             .clone()
+    }
+}
+
+struct TestOutputSink;
+
+impl crate::application::ProcessOutputSink for TestOutputSink {
+    fn persist<'a>(
+        &'a self,
+        _: &'a crate::domain::ProjectId,
+        _: &'a crate::domain::Service,
+        _: &'a crate::domain::ProcessOutput,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
     }
 }
 

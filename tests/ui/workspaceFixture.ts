@@ -1,6 +1,7 @@
 import type { Page } from "@playwright/test";
 import { emit } from "@tauri-apps/api/event";
 import type { ProjectDraft, ProjectErrorCode } from "../../src/services/tauri";
+import type { ProjectRuntimeStatus } from "../../src/services/runtime";
 
 export interface FixtureFailure {
   remaining: number;
@@ -20,6 +21,8 @@ export interface WorkspaceFixtureState {
   delays: Record<string, number>;
   eventCalls: { command: string; args: Record<string, unknown> }[];
   listeners: number[];
+  runtimeListeners: number[];
+  runtimes: Record<string, ProjectRuntimeStatus>;
 }
 
 declare global {
@@ -30,6 +33,7 @@ declare global {
       args?: Record<string, unknown>,
     ) => Promise<unknown>;
     emitProjectChange: (payload: unknown) => Promise<void>;
+    emitRuntimeChange: (revision: string) => Promise<void>;
   }
 }
 
@@ -107,11 +111,18 @@ export async function installWorkspaceFixture(
         delays: structuredClone(delays),
         eventCalls: [],
         listeners: [],
+        runtimeListeners: [],
+        runtimes: {},
       };
       window.workspaceFixture = state;
       window.invokeWorkspaceFixture = async (command, args = {}) => {
         state.calls.push({ command, args: structuredClone(args) });
-        const id = typeof args.id === "string" ? args.id : "";
+        const id =
+          typeof args.id === "string"
+            ? args.id
+            : typeof args.projectId === "string"
+              ? args.projectId
+              : "";
         const failure =
           state.failures[`${command}:${id}`] ?? state.failures[command];
         if (failure && failure.remaining > 0) {
@@ -119,6 +130,45 @@ export async function installWorkspaceFixture(
           throw { code: failure.code, message: "Synthetic backend failure" };
         }
         const snapshot = structuredClone(state.projects);
+        function runtimeStatus(): ProjectRuntimeStatus {
+          if (state.runtimes[id]) return state.runtimes[id];
+          const project = state.projects.find((project) => project.id === id);
+          if (!project)
+            throw {
+              code: "project_not_found",
+              message: "Synthetic missing project",
+            };
+          const runtime: ProjectRuntimeStatus = {
+            version: 1,
+            revision: "0",
+            projectId: id,
+            operation: null,
+            lastResult: null,
+            canRunAll: project.services.some((service) => service.enabled),
+            canStopAll: false,
+            canEditConfiguration: true,
+            closing: false,
+            shutdownFailed: false,
+            executionUnavailable: null,
+            services: project.services.map((service) => ({
+              serviceId: service.id,
+              state: "stopped",
+              readiness: "not_checked",
+              processId: null,
+              lastExit: null,
+              lastError: null,
+              canStart: service.enabled,
+              canStop: false,
+              canRestart: false,
+            })),
+          };
+          state.runtimes[id] = runtime;
+          return runtime;
+        }
+        const runtimeSnapshot =
+          command === "get_project_runtime"
+            ? structuredClone(runtimeStatus())
+            : null;
         const delay =
           state.delays[`${command}:${id}`] ?? state.delays[command] ?? 0;
         if (delay > 0)
@@ -128,6 +178,9 @@ export async function installWorkspaceFixture(
           name: project.name,
           serviceCount: project.services.length,
         });
+        if (command === "get_project_runtime") return runtimeSnapshot;
+        if (command === "control_project")
+          return structuredClone(runtimeStatus());
         if (command === "list_projects") return snapshot.map(summary);
         if (command === "select_project") {
           const project = snapshot.find((item) => item.id === id);
@@ -141,6 +194,14 @@ export async function installWorkspaceFixture(
         if (command === "create_project" || command === "update_project") {
           const project = structuredClone(args.project) as ProjectDraft;
           const exists = state.projects.some((item) => item.id === project.id);
+          if (
+            command === "update_project" &&
+            state.runtimes[project.id]?.canEditConfiguration === false
+          )
+            throw {
+              code: "configuration_in_use",
+              message: "Synthetic configuration guard",
+            };
           if (command === "create_project" && exists)
             throw {
               code: "project_already_exists",
@@ -156,6 +217,7 @@ export async function installWorkspaceFixture(
                 item.id === project.id ? project : item,
               )
             : [...state.projects, project];
+          delete state.runtimes[project.id];
           await window.emitProjectChange({
             version: 1,
             projectId: project.id,
@@ -164,6 +226,11 @@ export async function installWorkspaceFixture(
           return summary(project);
         }
         if (command === "remove_project") {
+          if (state.runtimes[id]?.canEditConfiguration === false)
+            throw {
+              code: "configuration_in_use",
+              message: "Synthetic configuration guard",
+            };
           state.projects = state.projects.filter(
             (project) => project.id !== id,
           );
@@ -212,11 +279,15 @@ export function recordWorkspaceEvents() {
   const state = window.workspaceFixture;
   window.emitProjectChange = (payload) =>
     emit("devdeck://project-changed", payload);
+  window.emitRuntimeChange = (revision) =>
+    emit("devdeck://runtime-changed", { version: 1, revision });
   internals.invoke = async (command, args = {}, options) => {
     if (!command.startsWith("plugin:event|"))
       return invoke(command, args, options);
     state.eventCalls.push({ command, args: structuredClone(args) });
-    const failure = state.failures[command];
+    const failure =
+      state.failures[`${command}:${String(args.event)}`] ??
+      state.failures[command];
     if (failure && failure.remaining > 0) {
       failure.remaining -= 1;
       throw new Error("Synthetic event registration failure");
@@ -225,11 +296,16 @@ export function recordWorkspaceEvents() {
     if (command === "plugin:event|listen") {
       if (typeof result !== "number")
         throw new Error("Expected a mock listener ID");
-      state.listeners.push(result);
+      if (args.event === "devdeck://runtime-changed")
+        state.runtimeListeners.push(result);
+      else state.listeners.push(result);
       const delay = state.delays[command] ?? 0;
       if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
     } else if (command === "plugin:event|unlisten") {
       state.listeners = state.listeners.filter((id) => id !== args.eventId);
+      state.runtimeListeners = state.runtimeListeners.filter(
+        (id) => id !== args.eventId,
+      );
     }
     return result;
   };

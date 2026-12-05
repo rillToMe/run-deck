@@ -2,12 +2,15 @@ import { Server } from "lucide-react";
 import { Button, EmptyState, StatusIndicator } from "../../components/ui";
 import type { ServiceDraft } from "../../services/tauri";
 import { adapterLabels } from "./serviceFormModel";
+import type { ProjectRuntimeStatus } from "../../services/runtime";
+import { ProcessStatus } from "./ServiceControls";
 
 interface ServiceListProps {
   services: readonly ServiceDraft[];
   selectedId?: string | null;
   filtered?: boolean;
   onSelect: (id: string, trigger: HTMLButtonElement) => void;
+  runtime?: ProjectRuntimeStatus | null;
 }
 
 export function ServiceList({
@@ -15,6 +18,7 @@ export function ServiceList({
   selectedId,
   filtered = false,
   onSelect,
+  runtime,
 }: ServiceListProps) {
   if (services.length === 0) {
     return (
@@ -38,9 +42,11 @@ export function ServiceList({
             <th scope="col" className="service-adapter-column">
               Adapter
             </th>
-            <th scope="col">Configuration</th>
+            <th scope="col" className="service-configuration-column">
+              Configuration
+            </th>
             <th scope="col" className="service-activity-column">
-              Activity
+              Process
             </th>
           </tr>
         </thead>
@@ -63,17 +69,24 @@ export function ServiceList({
                 <code className="service-executable">
                   {service.command.executable}
                 </code>
+                <span className="service-inline-configuration workspace-help">
+                  {service.enabled ? "Enabled" : "Disabled"}
+                </span>
               </td>
               <td className="service-adapter-column">
                 {adapterLabels[service.adapter]}
               </td>
-              <td>
+              <td className="service-configuration-column">
                 <StatusIndicator
                   label={service.enabled ? "Enabled" : "Disabled"}
                 />
               </td>
               <td className="service-activity-column">
-                <span className="workspace-help">Unavailable</span>
+                <ProcessStatus
+                  status={runtime?.services.find(
+                    (status) => status.serviceId === service.id,
+                  )}
+                />
               </td>
             </tr>
           ))}

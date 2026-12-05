@@ -297,7 +297,7 @@ Catatan konkurensi lifecycle:
 - [x] Buat design tokens dan komponen UI reusable sesuai DESIGN. (Baru diuji di Windows; Linux/macOS belum diuji.)
 - [x] Buat sidebar, dashboard, project forms, dan service list/detail. (Baru diuji di Windows; Linux/macOS belum diuji.)
 - [x] Buat typed frontend IPC service dan pembersihan event subscriptions. (CRUD dan event konfigurasi diuji di Windows; kontrak runtime mengikuti kontrol layanan.)
-- [ ] Buat kontrol layanan dan Run All/Stop All yang mencerminkan state core.
+- [x] Buat kontrol layanan dan Run All/Stop All yang mencerminkan state core. (Baru diuji di Windows; Linux/macOS belum diuji.)
 - [ ] Buat log viewer read-only dengan filter, search, copy, auto-scroll, dan wrapping.
 - [ ] Tangani ANSI/log tak tepercaya, output besar, keyboard, focus, dan ukuran jendela kecil.
 
@@ -311,13 +311,24 @@ Verifikasi fondasi mencakup 20 tes browser Microsoft Edge di Windows: label/erro
 
 Verifikasi workspace menambah 15 tes browser untuk CRUD, validasi, error/retry, respons pemilihan project yang terlambat, argumen persis, environment references, dependency removal, fokus keyboard, dan ukuran 1280/800/360px. Seluruh 35 tes browser lulus, termasuk regresi fokus direktori yang wajib diisi dan pemulihan fokus setelah membatalkan penghapusan. Dashboard, panel service, dan form juga ditinjau secara visual pada dua tema. Pengujian jendela Tauri dilewati sesuai permintaan pengguna; Linux/macOS belum diuji.
 
-Aktivitas proses, PID, health, execution events, dan jumlah layanan aktif/gagal ditandai belum tersedia. Kontrol Run All/Stop All belum diaktifkan sampai typed IPC runtime terhubung ke state application core. Nilai konfigurasi dan status proses tetap dibedakan; environment values tidak ditampilkan pada panel detail.
+Aktivitas proses, PID, last exit, dan jumlah layanan aktif/gagal terhubung ke snapshot application core melalui typed IPC runtime. Health/readiness tetap `not_checked`; execution history dan log viewer mengikuti item berikutnya. Nilai konfigurasi dan status proses tetap dibedakan; environment values tidak ditampilkan pada panel detail.
 
 Catatan IPC frontend: `src/services/tauri.ts` memetakan nama command ke request/response bertipe. Backend mengirim `devdeck://project-changed` setelah create/update/remove berhasil disimpan, dengan payload versioned yang hanya memuat ID dan jenis perubahan. Frontend memvalidasi payload dan membaca ulang data melalui command; event tidak menjadi sumber konfigurasi ataupun state proses.
 
 Subscription mengembalikan cleanup idempotent yang menonaktifkan callback langsung dan melepas listener meskipun registrasi baru selesai setelah unmount. Loading project tidak menunggu listener; pembacaan ulang setelah registrasi menutup celah perubahan saat setup. Event selama mutation digabungkan menjadi refresh setelah mutation selesai. Kegagalan subscription menyediakan reconnect dan tetap mengizinkan CRUD/refresh manual; kegagalan notifikasi tidak membatalkan write yang sudah tersimpan. Kontrak dan batas perilaku tercatat di `src/services/README.md`.
 
 Verifikasi IPC menambah 10 tes browser untuk pembaruan canonical, pemilihan setelah removal, event selama write, reconnect, payload invalid, Strict Mode, registrasi tertunda, serta cleanup normal/gagal. Total 45 tes browser lulus. Tes IPC Rust memakai runtime uji Tauri dan SQLite nyata tanpa membuka jendela; hasil suite Rust 117 lulus, 0 gagal, 1 helper ignored. TypeScript/build, Clippy `-D warnings`, format file terkait, diff check, pemeriksaan desain, dan audit npm juga lulus; audit tidak menemukan vulnerability. Pengujian tetap terbatas pada Windows.
+
+Catatan kontrol layanan:
+
+- `RuntimeController` menyimpan satu orchestrator per project yang pernah dijalankan. Membaca status tidak menjalankan proses. Command `get_project_runtime` dan `control_project` hanya menerima ID project/service terdaftar serta action bertipe; executable, argument, PID, dan environment tetap berasal dari konfigurasi yang divalidasi core.
+- Start menyertakan dependency transitif. Stop individual menghentikan dependent transitif lebih dahulu, mempertahankan dependency serta cabang independen. Restart mengganti selected service dan membiarkan dependent menunggu start manual. Run All melewati service nonaktif; Stop All dapat membatalkan startup aktif dan menunggu cleanup sebelum menghentikan proses tersisa.
+- Snapshot versioned menyediakan state, PID aktif, last exit, hasil operasi, error aman, serta kemampuan start/stop/restart/edit dari core. Event `devdeck://runtime-changed` hanya membawa version/revision. Frontend membaca ulang snapshot, menggabungkan notifikasi selama request, mengabaikan respons lama, dan melepas listener saat project berubah atau komponen unmount.
+- Default integrasi desktop adalah empat startup paralel, timeout startup 30 detik per service, timeout shutdown 10 detik per service, readiness eksplisit `ProcessRunning`, dan policy restart manual. `Running` tidak dianggap Ready. Pengaturan ini tidak mengubah schema konfigurasi tersimpan.
+- Edit/remove konfigurasi ditolak backend selama operation atau proses masih dikelola. Setelah berhenti, penggantian konfigurasi menunggu output capture selesai dan menutup pengawas lama. Adapter yang belum tersedia tetap dapat diedit tanpa menjalankan proses.
+- Penutupan aplikasi membatalkan startup, menghentikan semua project yang dikelola, menunggu output capture serta pengawas, lalu mengizinkan exit. Cleanup gagal mempertahankan jendela dan state untuk retry. Integrasi close event dikompilasi; pengujian jendela Tauri interaktif tetap dilewati sesuai permintaan pengguna.
+- Regresi baru mencakup stop individual/dependency protection, IPC dengan native process nyata, reuse proses saat start berulang, restart, konfigurasi aktif, cancellation, request bersamaan, abort, hasil parsial, cleanup retry, event bridge tanpa secret, dan output terakhir sebelum shutdown. Total suite Rust: 131 lulus, 0 gagal, 1 helper ignored.
+- Lima belas tes browser kontrol memeriksa state authoritative, tombol busy, PID/exit, hasil parsial, Stop All saat startup, error/retry, respons terlambat, reconnect/cleanup, keyboard, dan lebar 1280/800/360px. Total 60 tes browser lulus. Inspeksi visual dua tema, build/typecheck, Clippy, format file terkait, diff check, pemeriksaan desain, dan audit dependency juga dijalankan di Windows. Linux/macOS belum diuji.
 
 ### Fase 5 — Health dan diagnostics
 

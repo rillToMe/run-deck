@@ -17,6 +17,7 @@ use crate::{
 };
 
 mod concurrency;
+mod individual_stop;
 mod recovery;
 mod shutdown;
 

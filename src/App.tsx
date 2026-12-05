@@ -19,6 +19,8 @@ import { ProjectForm } from "./features/projects/ProjectForm";
 import { ProjectsView } from "./features/projects/ProjectsView";
 import { useProjects } from "./features/projects/useProjects";
 import { ServicesView } from "./features/services/ServicesView";
+import { useProjectRuntime } from "./features/services/useProjectRuntime";
+import { RuntimeFeedback } from "./features/services/RuntimeFeedback";
 import "./styles/workspace.css";
 
 function App() {
@@ -31,6 +33,7 @@ function App() {
   const heading = useRef<HTMLHeadingElement>(null);
   const serviceTrigger = useRef<HTMLButtonElement | null>(null);
   const project = workspace.project;
+  const runtime = useProjectRuntime(project);
   const disabled =
     workspace.busy ||
     workspace.projectState !== "ready" ||
@@ -72,7 +75,11 @@ function App() {
     content = (
       <ProjectsView
         workspace={workspace}
-        disabled={disabled}
+        disabled={
+          disabled ||
+          !runtime.snapshot?.canEditConfiguration ||
+          runtime.pending.length > 0
+        }
         returnFocusRef={heading}
         onOpen={(id) => {
           workspace.select(id);
@@ -83,7 +90,11 @@ function App() {
   } else if (project) {
     content =
       view === "dashboard" ? (
-        <Dashboard project={project} onSelectService={selectService} />
+        <Dashboard
+          project={project}
+          onSelectService={selectService}
+          runtime={runtime.snapshot}
+        />
       ) : (
         <ServicesView
           project={project}
@@ -94,6 +105,7 @@ function App() {
           onSave={workspace.save}
           onSaved={setSelectedServiceId}
           returnFocusRef={heading}
+          runtime={runtime}
         />
       );
   } else if (
@@ -177,18 +189,30 @@ function App() {
             </p>
           </div>
           <div className="workspace-actions">
-            {view === "dashboard" && project && (
+            {view !== "projects" && project && (
               <>
                 <Button
-                  disabled
-                  title="Service controls are not available yet."
+                  disabled={
+                    disabled ||
+                    runtime.pending.length > 0 ||
+                    !runtime.snapshot?.canRunAll
+                  }
+                  onClick={() => {
+                    void runtime.execute("run_all");
+                  }}
                 >
                   <Play aria-hidden="true" />
                   Run All
                 </Button>
                 <Button
-                  disabled
-                  title="Service controls are not available yet."
+                  disabled={
+                    disabled ||
+                    runtime.pending.includes("stop_all") ||
+                    !runtime.snapshot?.canStopAll
+                  }
+                  onClick={() => {
+                    void runtime.execute("stop_all");
+                  }}
                 >
                   <Square aria-hidden="true" />
                   Stop All
@@ -210,6 +234,17 @@ function App() {
             />
           </div>
         </div>
+        {project && (
+          <>
+            <RuntimeFeedback runtime={runtime} project={project} />
+            {runtime.snapshot && !runtime.snapshot.canEditConfiguration && (
+              <p className="workspace-help runtime-configuration-notice">
+                Stop all services before editing project or service
+                configuration.
+              </p>
+            )}
+          </>
+        )}
         {workspace.updatesState === "error" && (
           <div className="workspace-error">
             <Message

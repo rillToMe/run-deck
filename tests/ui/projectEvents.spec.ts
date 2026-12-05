@@ -9,6 +9,9 @@ async function openWorkspace(page: Page) {
   await expect
     .poll(() => page.evaluate(() => window.workspaceFixture.listeners.length))
     .toBe(1);
+  await expect(
+    page.getByRole("button", { name: "Run All", exact: true }),
+  ).toBeEnabled();
 }
 
 test("project loading remains available while event registration is pending", async ({
@@ -25,7 +28,9 @@ test("project loading remains available while event registration is pending", as
     page.getByRole("button", { name: "New project", exact: true }),
   ).toBeEnabled();
   const calls = await page.evaluate(() =>
-    window.workspaceFixture.eventCalls.map((call) => call.command),
+    window.workspaceFixture.eventCalls
+      .filter((call) => call.args.event === "devdeck://project-changed")
+      .map((call) => call.command),
   );
   expect(
     calls.filter((command) => command === "plugin:event|unlisten"),
@@ -209,7 +214,9 @@ test("Strict Mode removes its old listener even when registration resolves late"
   });
   await openWorkspace(page);
   const calls = await page.evaluate(() =>
-    window.workspaceFixture.eventCalls.map((call) => call.command),
+    window.workspaceFixture.eventCalls
+      .filter((call) => call.args.event === "devdeck://project-changed")
+      .map((call) => call.command),
   );
   expect(
     calls.filter((command) => command === "plugin:event|listen"),

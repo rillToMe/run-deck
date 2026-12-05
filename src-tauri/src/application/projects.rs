@@ -58,6 +58,10 @@ pub struct ProjectSummary {
 }
 
 impl ProjectDraft {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
     pub fn into_project(self) -> Result<Project, DomainError> {
         Project::new(
             ProjectId::new(self.id)?,

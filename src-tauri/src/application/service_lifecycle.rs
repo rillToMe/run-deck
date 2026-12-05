@@ -120,6 +120,15 @@ struct LifecycleStatus<R> {
     last_error: Option<AdapterError>,
     event: Option<LifecycleEvent>,
     notifications: Arc<Notify>,
+    changes: watch::Sender<u64>,
+}
+
+pub(crate) struct LifecycleSnapshot {
+    pub state: ProcessState,
+    pub identity: Option<ProcessIdentity>,
+    pub last_exit: Option<ProcessExit>,
+    pub last_error: Option<AdapterError>,
+    pub cleanup_required: bool,
 }
 
 struct LifecycleTransition<'a, R> {
@@ -154,11 +163,16 @@ impl<R> Drop for LifecycleTransition<'_, R> {
             message,
             true,
         ));
-        status.notifications.notify_one();
+        status.changed();
     }
 }
 
 impl<R> LifecycleStatus<R> {
+    fn changed(&self) {
+        self.notifications.notify_one();
+        self.changes
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
     fn publish(&mut self, kind: LifecycleEventKind) {
         let sequence = self
             .event
@@ -171,7 +185,7 @@ impl<R> LifecycleStatus<R> {
             kind,
             error: self.last_error.clone(),
         });
-        self.notifications.notify_one();
+        self.changed();
     }
 
     fn transition(&mut self, next: ProcessState) -> Result<(), LifecycleError> {
@@ -182,6 +196,7 @@ impl<R> LifecycleStatus<R> {
             });
         }
         self.state = next;
+        self.changed();
         Ok(())
     }
 }
@@ -203,7 +218,14 @@ pub struct ServiceLifecycle<A: ServiceAdapter> {
 
 impl<A: ServiceAdapter> ServiceLifecycle<A> {
     pub fn new(service: Service, adapter: A) -> Self {
-        Self::with_output_sink_inner(service, adapter, None, None, Arc::new(Notify::new()))
+        Self::with_output_sink_inner(
+            service,
+            adapter,
+            None,
+            None,
+            Arc::new(Notify::new()),
+            watch::channel(0).0,
+        )
     }
 
     pub fn with_output_sink(
@@ -218,6 +240,7 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
             adapter,
             output_sink,
             Arc::new(Notify::new()),
+            watch::channel(0).0,
         )
     }
 
@@ -227,6 +250,7 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
         adapter: A,
         output_sink: Arc<dyn ProcessOutputSink>,
         notifications: Arc<Notify>,
+        changes: watch::Sender<u64>,
     ) -> Self {
         Self::with_output_sink_inner(
             service,
@@ -234,6 +258,7 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
             Some(project_id),
             Some(output_sink),
             notifications,
+            changes,
         )
     }
 
@@ -243,6 +268,7 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
         project_id: Option<ProjectId>,
         output_sink: Option<Arc<dyn ProcessOutputSink>>,
         notifications: Arc<Notify>,
+        changes: watch::Sender<u64>,
     ) -> Self {
         let (_, output_receiver) = mpsc::channel(1);
         Self {
@@ -262,6 +288,7 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
                 last_error: None,
                 event: None,
                 notifications,
+                changes,
             })),
             monitor_shutdown: CancellationToken::new(),
             output_shutdown: CancellationToken::new(),
@@ -494,6 +521,7 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
             let mut status = self.status();
             status.transition(ProcessState::Running)?;
             status.identity = Some(identity.clone());
+            status.changed();
         }
 
         let (output_sender, output_receiver) = mpsc::channel(LIFECYCLE_OUTPUT_CAPACITY);
@@ -661,7 +689,7 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
         status.transition(ProcessState::Stopped)?;
         status.last_exit = Some(exit);
         status.last_error = None;
-        status.notifications.notify_one();
+        status.changed();
         transition.completed = true;
         Ok(())
     }
@@ -691,7 +719,7 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
                 false,
             ));
         }
-        status.notifications.notify_one();
+        status.changed();
         result
     }
 
@@ -713,6 +741,19 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
         self.status().state
     }
 
+    pub(crate) fn snapshot(&self) -> LifecycleSnapshot {
+        let status = self.status();
+        LifecycleSnapshot {
+            state: status.state,
+            identity: status.identity.clone(),
+            last_exit: status.last_exit.clone(),
+            last_error: status.last_error.clone(),
+            cleanup_required: status.runtime.is_some()
+                && status.last_exit.is_none()
+                && status.state != ProcessState::Stopped,
+        }
+    }
+
     pub async fn process_identity(&self) -> Option<ProcessIdentity> {
         self.status().identity.clone()
     }
@@ -730,6 +771,11 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
 
     pub async fn last_output_error(&self) -> Option<String> {
         self.output_error.lock().await.clone()
+    }
+
+    pub(crate) async fn drain_output(&self, timeout: Duration) -> Result<(), LifecycleError> {
+        self.finish_output_capture(operation_deadline(timeout)?, &CancellationToken::new())
+            .await
     }
 
     pub async fn dropped_output_bytes(&self) -> u64 {
@@ -844,7 +890,7 @@ impl<A: ServiceAdapter> ServiceLifecycle<A> {
         if status.state == ProcessState::Stopping {
             status.transition(ProcessState::Failed)?;
             status.last_error = Some(error);
-            status.notifications.notify_one();
+            status.changed();
         }
         Ok(())
     }

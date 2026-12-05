@@ -21,7 +21,7 @@ async function servicesPage(page: Page) {
   ).toBeVisible();
 }
 
-test("dashboard uses configured counts and keeps unknown runtime activity unavailable", async ({
+test("dashboard uses configured counts and authoritative stopped runtime state", async ({
   page,
 }) => {
   await installWorkspaceFixture(page);
@@ -31,7 +31,7 @@ test("dashboard uses configured counts and keeps unknown runtime activity unavai
   ).toHaveCount(4);
   await expect(
     page.getByRole("button", { name: "Run All", exact: true }),
-  ).toBeDisabled();
+  ).toBeEnabled();
   await expect(
     page.getByRole("button", { name: "Stop All", exact: true }),
   ).toBeDisabled();
@@ -40,7 +40,7 @@ test("dashboard uses configured counts and keeps unknown runtime activity unavai
       .locator(".workspace-metrics > div")
       .filter({ hasText: "Active services" })
       .locator("dd"),
-  ).toHaveText("Not available");
+  ).toHaveText("0");
   await expect(
     page
       .locator(".workspace-metrics > div")
@@ -56,7 +56,9 @@ test("dashboard uses configured counts and keeps unknown runtime activity unavai
   );
   expect(
     commands.every((command) =>
-      ["list_projects", "select_project"].includes(command),
+      ["list_projects", "select_project", "get_project_runtime"].includes(
+        command,
+      ),
     ),
   ).toBe(true);
 });

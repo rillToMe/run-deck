@@ -22,6 +22,43 @@ impl<A: ServiceAdapter + 'static> ProjectOrchestrator<A> {
         timeout: Duration,
         cancellation: &CancellationToken,
     ) -> Result<StopReport, OrchestrationError> {
+        let selected = self.graph.topological_order().iter().cloned().collect();
+        self.stop_services(selected, timeout, cancellation).await
+    }
+
+    pub async fn stop_selected(
+        &self,
+        selected: &[ServiceId],
+        timeout: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<StopReport, OrchestrationError> {
+        let mut affected = HashSet::new();
+        for id in selected {
+            if !self.services.contains_key(id) {
+                return Err(OrchestrationError::ServiceNotFound(id.clone()));
+            }
+            affected.insert(id.clone());
+        }
+        for id in self.graph.topological_order() {
+            if self
+                .graph
+                .dependencies(id)
+                .unwrap_or_default()
+                .iter()
+                .any(|id| affected.contains(id))
+            {
+                affected.insert(id.clone());
+            }
+        }
+        self.stop_services(affected, timeout, cancellation).await
+    }
+
+    async fn stop_services(
+        &self,
+        selected: HashSet<ServiceId>,
+        timeout: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<StopReport, OrchestrationError> {
         if timeout.is_zero() || std::time::Instant::now().checked_add(timeout).is_none() {
             return Err(OrchestrationError::InvalidShutdownTimeout);
         }
@@ -30,7 +67,11 @@ impl<A: ServiceAdapter + 'static> ProjectOrchestrator<A> {
             _ = cancellation.cancelled() => return Err(OrchestrationError::Cancelled),
             operation = self.operation.lock() => operation,
         };
-        for service in self.services.values() {
+        for (_, service) in self
+            .services
+            .iter()
+            .filter(|(id, _)| selected.contains(*id))
+        {
             let mut recovery = service.recovery.lock().await;
             recovery.manual_revision = recovery.manual_revision.wrapping_add(1);
             recovery.stop_requested = true;
@@ -39,6 +80,9 @@ impl<A: ServiceAdapter + 'static> ProjectOrchestrator<A> {
         let mut report = StopReport::default();
         let mut protected: HashMap<ServiceId, ServiceId> = HashMap::new();
         for service_id in self.graph.topological_order().iter().rev() {
+            if !selected.contains(service_id) {
+                continue;
+            }
             if cancellation.is_cancelled() {
                 report.cancelled = true;
                 break;
@@ -81,6 +125,9 @@ impl<A: ServiceAdapter + 'static> ProjectOrchestrator<A> {
         }
 
         for service_id in self.graph.topological_order().iter().rev() {
+            if !selected.contains(service_id) {
+                continue;
+            }
             if let Some(service) = self.services.get(service_id)
                 && service.lifecycle.state().await != ProcessState::Stopped
             {

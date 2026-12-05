@@ -11,7 +11,8 @@ fn greet(name: &str) -> String {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() -> tauri::Result<()> {
-    tauri::Builder::default()
+    use tauri::Manager;
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             use tauri::Manager;
@@ -23,9 +24,21 @@ pub fn run() -> tauri::Result<()> {
             )
             .map_err(std::io::Error::other)?;
             app.manage(repository);
-            app.manage(std::sync::Arc::new(infrastructure::ProcessLogStore::new(
+            let logs = std::sync::Arc::new(infrastructure::ProcessLogStore::new(
                 infrastructure::ProcessLogStoreConfig::new(data_dir.join("logs")),
-            )));
+            ));
+            app.manage(logs.clone());
+            let controller = std::sync::Arc::new(application::RuntimeController::new(
+                |_| infrastructure::NativeProcessAdapter,
+                logs,
+                ipc::runtime::desktop_options().map_err(std::io::Error::other)?,
+                std::time::Duration::from_secs(10),
+            ));
+            app.manage(ipc::runtime::RuntimeTasks::start(
+                app.handle().clone(),
+                &controller,
+            ));
+            app.manage(controller);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -35,7 +48,30 @@ pub fn run() -> tauri::Result<()> {
             ipc::update_project,
             ipc::list_projects,
             ipc::select_project,
-            ipc::remove_project
+            ipc::remove_project,
+            ipc::runtime::get_project_runtime,
+            ipc::runtime::control_project
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())?;
+    app.run(|app, event| {
+        let tasks = app.state::<std::sync::Arc<ipc::runtime::RuntimeTasks>>();
+        if tasks.exit_ready.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        match event {
+            tauri::RunEvent::WindowEvent {
+                event: tauri::WindowEvent::CloseRequested { api, .. },
+                ..
+            } => {
+                api.prevent_close();
+                tasks.request_exit(app.clone(), 0);
+            }
+            tauri::RunEvent::ExitRequested { api, code, .. } => {
+                api.prevent_exit();
+                tasks.request_exit(app.clone(), code.unwrap_or(0));
+            }
+            _ => {}
+        }
+    });
+    Ok(())
 }
